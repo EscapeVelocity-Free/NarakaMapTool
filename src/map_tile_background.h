@@ -12,13 +12,14 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
-// Loads high-resolution map tiles away from the overlay UI thread. The overlay
-// owns rendering; this class only owns tile discovery, decoding, and caching.
+// The worker discovers and decodes the base image and tiles. Only the UI
+// thread accesses the published images and the LRU cache.
 class MapTileBackground {
 public:
     static constexpr int kTileSize = 256;
@@ -53,6 +54,8 @@ public:
     void setRootPath(const std::filesystem::path& rootPath);
     void setMap(const std::string& mapId, int layer);
     void clearCache();
+    void requestBackground(const std::filesystem::path& file);
+    Gdiplus::Image* background() const { return m_background.get(); }
 
     // Called by the UI thread for the currently visible tile range.
     // A new frame supersedes queued requests from an older viewport, while
@@ -72,11 +75,31 @@ public:
     std::size_t cachedTileCount() const;
 
 private:
+    struct MapRequest {
+        std::uint64_t generation;
+        std::filesystem::path file;
+        std::filesystem::path directory;
+        std::filesystem::path legacyDirectory;
+    };
+
+    struct Level {
+        int zoom;
+        std::filesystem::path directory;
+        std::filesystem::path legacyDirectory;
+        std::filesystem::path extension;
+    };
+
+    struct MapResult {
+        std::uint64_t generation;
+        TileImage background;
+        std::vector<Level> levels;
+    };
+
     struct TileRequest {
         TileKey key;
-        std::uint64_t generation = 0;
-        std::uint64_t viewportRevision = 0;
+        std::uint64_t generation;
         std::filesystem::path path;
+        std::filesystem::path legacyPath;
     };
 
     struct TileResult {
@@ -103,23 +126,24 @@ private:
     void workerMain();
     void notifyMainThread();
     void cacheResult(const TileResult& result);
-    std::filesystem::path tilePathFor(const TileKey& key) const;
-    std::filesystem::path resolveTilePath(const std::filesystem::path& basePath) const;
-    bool tileExists(const std::filesystem::path& basePath) const;
-    void refreshAvailableZooms();
+    static MapResult loadMap(const MapRequest& request);
 
     const std::size_t m_cacheCapacity;
     std::filesystem::path m_rootPath;
     std::string m_mapId;
     int m_layer = 0;
     int m_maxZoom = -1;
-    std::vector<int> m_availableZooms;
+    std::vector<Level> m_levels;
+    TileImage m_background;
+    bool m_requested = false;
 
     std::map<TileKey, CacheEntry> m_cache;
     std::list<TileKey> m_lru;
 
     std::mutex m_mutex;
     std::condition_variable m_cv;
+    std::optional<MapRequest> m_mapRequest;
+    std::optional<MapResult> m_mapResult;
     std::deque<TileRequest> m_pending;
     // Keep queued and currently decoding keys separate. A new viewport can
     // discard the former without duplicating work for the latter.
@@ -127,7 +151,6 @@ private:
     std::set<RequestKey> m_inFlightKeys;
     std::deque<TileResult> m_completed;
     std::uint64_t m_generation = 0;
-    std::uint64_t m_viewportRevision = 0;
     int m_viewportZoom = -1;
     int m_viewportFirstX = -1;
     int m_viewportLastX = -1;

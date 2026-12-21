@@ -1,6 +1,6 @@
 ﻿#include "overlay_window.h"
 #include <array>
-#include <fstream>
+#include "resource_catalog.h"
 #include <filesystem>
 #include <shlwapi.h>
 #include <cmath>
@@ -21,6 +21,7 @@ namespace fs = std::filesystem;
 namespace {
 constexpr double ROUTE_POINT_HIT_RADIUS = 80.0;
 constexpr int ROUTE_OPTIMIZE_BUDGET_MS = 35;
+constexpr UINT kPresentFrame = WM_APP + 3;
 constexpr UINT_PTR kZoomQualityTimerId = 2;
 constexpr UINT kZoomQualityDelayMs = 150; // 滚轮静止 150ms 后恢复高质量插值
 using RouteCoord = std::pair<double, double>;
@@ -35,7 +36,9 @@ double RouteEdgeLength(const std::vector<RouteCoord>& coords, const std::vector<
     return std::sqrt(ScreenDistanceSq(coords[order[left]], coords[order[right]]));
 }
 
-std::vector<size_t> BuildNearestNeighborRoute(const std::vector<RouteCoord>& coords, const std::vector<size_t>& candidates, size_t startPointIndex) {
+template<class Cancelled>
+std::vector<size_t> BuildNearestNeighborRoute(const std::vector<RouteCoord>& coords,
+    const std::vector<size_t>& candidates, size_t startPointIndex, Cancelled cancelled) {
     if (candidates.empty()) return {};
 
     std::vector<size_t> route;
@@ -51,6 +54,7 @@ std::vector<size_t> BuildNearestNeighborRoute(const std::vector<RouteCoord>& coo
     visited[current] = true;
 
     while (route.size() < candidates.size()) {
+        if (cancelled()) return {};
         size_t bestIndex = candidates.front();
         double bestDist = (std::numeric_limits<double>::max)();
 
@@ -71,7 +75,9 @@ std::vector<size_t> BuildNearestNeighborRoute(const std::vector<RouteCoord>& coo
     return route;
 }
 
-void OptimizeRoute2Opt(const std::vector<RouteCoord>& coords, std::vector<size_t>& route, int budgetMs) {
+template<class Cancelled>
+void OptimizeRoute2Opt(const std::vector<RouteCoord>& coords,
+    std::vector<size_t>& route, int budgetMs, Cancelled cancelled) {
     if (route.size() < 4) return;
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budgetMs);
@@ -80,7 +86,7 @@ void OptimizeRoute2Opt(const std::vector<RouteCoord>& coords, std::vector<size_t
     while (improved && std::chrono::steady_clock::now() < deadline) {
         improved = false;
         for (size_t i = 1; i + 2 < route.size(); ++i) {
-            if (std::chrono::steady_clock::now() >= deadline) return;
+            if (cancelled() || std::chrono::steady_clock::now() >= deadline) return;
 
             for (size_t j = i + 1; j + 1 < route.size(); ++j) {
                 double oldLength = RouteEdgeLength(coords, route, i - 1, i) + RouteEdgeLength(coords, route, j, j + 1);
@@ -134,27 +140,17 @@ void PremultiplyDibPixels(void* bits, int pixelCount) {
     }
 }
 
-// 资源数据缓存：整个进程只解析一次 resources_naraka.json，
-// 勾选/切图/图层切换时 loadData 直接复用，避免每次全量读盘 + JSON 树构建（性能优化）。
-const nlohmann::json& CachedResourceData() {
-    static const nlohmann::json data = []() {
-        nlohmann::json parsed;
-        const fs::path dataPath = fs::u8path(ConfigManager::resourcePath) / "resources_naraka.json";
-        std::ifstream input(dataPath);
-        if (input.is_open()) {
-            try {
-                input >> parsed;
-            }
-            catch (...) {
-                Logger::error("Failed to parse resource data file: {}", dataPath.string());
-            }
-        }
-        else {
-            Logger::error("Failed to open resource data file: {}", dataPath.string());
-        }
-        return parsed;
-    }();
-    return data;
+constexpr int kIconSize = 24;
+
+std::unique_ptr<Bitmap> scaledImage(Image* source, int width, int height) {
+    auto result = std::make_unique<Bitmap>(width, height, PixelFormat32bppPARGB);
+    if (result->GetLastStatus() != Ok) return {};
+    Graphics graphics(result.get());
+    graphics.SetInterpolationMode(InterpolationModeHighQualityBilinear);
+    graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+    graphics.Clear(Color(0, 0, 0, 0));
+    if (graphics.DrawImage(source, 0, 0, width, height) != Ok) return {};
+    return result;
 }
 }
 
@@ -218,7 +214,7 @@ static std::string ResolveMapTileSourceId(const std::string& mapId) {
     return mapId;
 }
 
-OverlayWindow::OverlayWindow() : m_hwnd(NULL), m_bgImg(NULL), m_currentMapId("2"), m_currentMapName(u8"龙隐洞天") {
+OverlayWindow::OverlayWindow() : m_hwnd(nullptr) {
     GdiplusStartupInput si;
     const Status status = GdiplusStartup(&m_gdiToken, &si, NULL);
     if (status == Ok) {
@@ -231,12 +227,17 @@ OverlayWindow::OverlayWindow() : m_hwnd(NULL), m_bgImg(NULL), m_currentMapId("2"
     // Start tile decoding only after GDI+ has been initialized. The worker is
     // idle until a map background requests its first visible tile.
     m_tileBackground.start();
+    m_navigationTimer.setSingleShot(true);
+    m_navigationTimer.setTimerType(Qt::PreciseTimer);
+    QObject::connect(&m_navigationTimer, &QTimer::timeout, [this]() { advanceNavigation(); });
 
     // 启动常驻路线工作线程：避免每次重建路线时创建/销毁线程，也不阻塞 UI
     m_routeThread = std::thread(&OverlayWindow::routeWorkerMain, this);
 }
 
 OverlayWindow::~OverlayWindow() {
+    cancelNavigation();
+    ++m_routeRevision;
     Logger::info("Destroying overlay window: cached_icons={} cached_zones={} active_points={} active_zones={}",
         m_iconCache.size(), m_zoneImageCache.size(), m_points.size(), m_zones.size());
 
@@ -254,102 +255,52 @@ OverlayWindow::~OverlayWindow() {
     m_tileBackground.stop();
     m_tileBackground.clearCache();
 
+    if (m_hwnd) DestroyWindow(m_hwnd);
     releaseRenderSurface();
-    if (m_bgImg) delete m_bgImg;
-    for (auto& pair : m_iconCache) delete pair.second;
-    for (auto& pair : m_zoneImageCache) delete pair.second;
+    clearZoneImageCache();
+    m_iconCache.clear();
     GdiplusShutdown(m_gdiToken);
 }
 
 void OverlayWindow::clearZoneImageCache() {
-    // 区域图按地图划分（每张地图约 16-34 张），切图后旧地图区域图不再使用，
-    // 及时释放避免 7 张地图的 147 张图片全部常驻内存（性能优化）。
-    for (auto& pair : m_zoneImageCache) {
-        delete pair.second;
-    }
     m_zoneImageCache.clear();
+    m_scaledZones.clear();
 }
 
-void OverlayWindow::setMap(const std::string& mapId, const std::string& mapName) {
-    Logger::info("Overlay map switch requested: previous_id={} target_id={} target_name={} background_enabled={}",
-        m_currentMapId, mapId, mapName, m_showBackground);
-    m_currentMapId = mapId;
-    m_currentMapName = mapName;
-    m_currentLayer = 0;
-    m_routeStartId.clear();
-    m_excludedPointIds.clear();
-    m_routeOrder.clear();
-    m_mapTransform.reset(m_winX, m_winY, m_winSize);
-    clearZoneImageCache();
+void OverlayWindow::updateSelection(const std::string& mapId, const std::string& mapName,
+    int layer, const std::vector<std::string>& keys) {
+    if (mapId != "6") layer = 0;
+    if (layer < 0 || layer > 1) return;
+    const bool changedMap = mapId != m_currentMapId;
+    if (changedMap || layer != m_currentLayer) {
+        if (changedMap) {
+            m_routeStartId.clear();
+            m_excludedPointIds.clear();
+        }
+        m_currentMapId = mapId;
+        Logger::info("Map selected: id={} name={} layer={}", mapId, mapName, layer);
+        m_currentLayer = layer;
+        m_mapTransform.reset(m_winX, m_winY, m_winSize);
+        m_wheelRemainder = 0;
+        m_lowQualityZoom = false;
+        clearZoneImageCache();
+        m_backgroundFrameDirty = true;
+        m_tileBackground.setMap(ResolveMapTileSourceId(mapId), layer);
+        requestBackground();
+    } else if (m_activeKeys == keys) {
+        return;
+    }
 
-    loadMapBackground();
+    cancelNavigation();
+    m_activeKeys = keys;
     loadData();
     invalidate();
 }
 
-void OverlayWindow::setMapLayer(int layer) {
-    if (layer < 0 || layer > 1) {
-        Logger::warn("Ignoring invalid map layer: map_id={} layer={}", m_currentMapId, layer);
-        return;
-    }
-    if (m_currentMapId != "6") {
-        m_currentLayer = 0;
-        return;
-    }
-    if (m_currentLayer == layer) {
-        return;
-    }
-
-    Logger::info("Overlay map layer switch requested: map_id={} previous_layer={} target_layer={}",
-        m_currentMapId, m_currentLayer, layer);
-    m_currentLayer = layer;
-    m_mapTransform.reset(m_winX, m_winY, m_winSize);
-    clearZoneImageCache();
-    loadMapBackground();
-    loadData();
-    invalidate();
-}
-
-void OverlayWindow::loadMapBackground() {
-    m_backgroundFrameDirty = true;
-    m_tileBackground.setMap(ResolveMapTileSourceId(m_currentMapId), m_currentLayer);
-    if (m_bgImg) {
-        delete m_bgImg;
-        m_bgImg = nullptr;
-    }
-
-    try {
-        std::string fileName = ResolveMapBackgroundName(m_currentMapId, m_currentLayer);
-        if (fileName.empty()) {
-            Logger::warn("Unknown map selection: id={} name={}", m_currentMapId, m_currentMapName);
-        }
-
-        fs::path fullPath = fs::u8path(ConfigManager::mapImagePath) / fileName;
-
-        Logger::debug("Loading map file: {}", fullPath.string());
-
-        if (!fs::exists(fullPath)) {
-            Logger::error("Target map file does not exist: {}", fullPath.string());
-        }
-        else {
-            // 3. Load the image
-            m_bgImg = Image::FromFile(fullPath.wstring().c_str());
-
-            if (m_bgImg->GetLastStatus() != Ok) {
-                Logger::error("GDI+ failed to load image. Status: {}", (int)m_bgImg->GetLastStatus());
-                delete m_bgImg;
-                m_bgImg = nullptr;
-            }
-            else {
-                Logger::info("Map background loaded: id={} name={} layer={} file={} dimensions={}x{}",
-                    m_currentMapId, m_currentMapName, m_currentLayer, fullPath.string(),
-                    m_bgImg->GetWidth(), m_bgImg->GetHeight());
-            }
-        }
-    }
-    catch (const std::exception& e) {
-        Logger::error("Critical error during map switching: {}", e.what());
-    }
+void OverlayWindow::requestBackground() {
+    if (!m_showBackground || m_backgroundOpacity == 0 || m_currentMapId.empty()) return;
+    const auto file = ResolveMapBackgroundName(m_currentMapId, m_currentLayer);
+    m_tileBackground.requestBackground(fs::u8path(ConfigManager::mapImagePath) / file);
 }
 
 void OverlayWindow::init(HINSTANCE hInst) {
@@ -386,23 +337,6 @@ void OverlayWindow::init(HINSTANCE hInst) {
     }
     m_tileBackground.setNotifyWindow(m_hwnd);
     m_tileBackground.setRootPath(fs::u8path(ConfigManager::mapImagePath));
-    // 不再使用颜色键透明，避免半透明 PNG 和抗锯齿像素被错误抠成黑白块。
-    ShowWindow(m_hwnd, SW_SHOW);
-}
-
-void OverlayWindow::updateResources(const std::vector<std::string>& keys) {
-    std::ostringstream keyList;
-    for (size_t index = 0; index < keys.size(); ++index) {
-        if (index > 0) {
-            keyList << ',';
-        }
-        keyList << keys[index];
-    }
-    Logger::info("Overlay resource update requested: map_id={} key_count={} keys=[{}]",
-        m_currentMapId, keys.size(), keyList.str());
-    m_activeKeys = keys;
-    loadData();
-    invalidate();
 }
 
 void OverlayWindow::loadData() {
@@ -410,21 +344,21 @@ void OverlayWindow::loadData() {
         m_currentMapId, "resources_naraka.json", m_activeKeys.size());
     try {
         // 使用进程级缓存，避免每次勾选/切图都重新读盘解析（性能优化）
-        const nlohmann::json& data = CachedResourceData();
-        if (data.empty() && !data.is_array()) {
+        const auto& data = ResourceCatalog::shared().data();
+        if (!data.is_array()) {
             return;
         }
         m_points.clear();
         m_zones.clear();
         size_t matchingMapEntries = 0;
         size_t selectedTypeEntries = 0;
-        size_t zoneCount = 0;
         for (auto& item : data) {
             if (item.value("map", "") == m_currentMapId) {
                 ++matchingMapEntries;
                 for (const auto& key : m_activeKeys) {
                     if (item.contains(key)) {
                         ++selectedTypeEntries;
+                        Image* icon = key == "highResourceZone" ? nullptr : GetIcon(key);
                         size_t markerIndex = 0;
                         for (auto& marker : item[key]["MarkerList"]) {
                             if (m_currentMapId == "6" && marker.value("layer", 0) != m_currentLayer) {
@@ -452,7 +386,6 @@ void OverlayWindow::loadData() {
                                 const double halfW = marker.value("halfW", 0.0);
                                 const double halfH = marker.value("halfH", 0.0);
                                 m_zones.push_back({ id, key, mapX, mapY, halfW, halfH });
-                                ++zoneCount;
                             }
                             else {
                                 // 网站同款范围圆：bell(侦察钟) 半径100，forbiddenSeal(奥义封印) 半径50（2048 坐标系）
@@ -464,7 +397,7 @@ void OverlayWindow::loadData() {
                                     radiusMap = 50.0;
                                 }
                                 // 图标指针提前解析缓存，绘制循环不再每帧 std::map 查找（性能优化）
-                                m_points.push_back({ id, key, mapX, mapY, radiusMap, GetIcon(key) });
+                                m_points.push_back({ id, key, mapX, mapY, radiusMap, icon });
                             }
                             ++markerIndex;
                         }
@@ -473,13 +406,15 @@ void OverlayWindow::loadData() {
             }
         }
 
-        std::set<std::string> validIds;
-        for (const auto& point : m_points) validIds.insert(point.id);
-        for (auto it = m_excludedPointIds.begin(); it != m_excludedPointIds.end();) {
-            it = validIds.count(*it) ? std::next(it) : m_excludedPointIds.erase(it);
-        }
-        if (!m_routeStartId.empty() && !validIds.count(m_routeStartId)) {
-            m_routeStartId.clear();
+        if (!m_excludedPointIds.empty() || !m_routeStartId.empty()) {
+            std::set<std::string> validIds;
+            for (const auto& point : m_points) validIds.insert(point.id);
+            for (auto it = m_excludedPointIds.begin(); it != m_excludedPointIds.end();) {
+                it = validIds.count(*it) ? std::next(it) : m_excludedPointIds.erase(it);
+            }
+            if (!m_routeStartId.empty() && !validIds.count(m_routeStartId)) {
+                m_routeStartId.clear();
+            }
         }
         rebuildRoute();
         Logger::info("Resource data loaded: map_id={} layer={} map_entries={} matched_resource_types={} active_points={} active_zones={} excluded_points={} route_points={}",
@@ -491,16 +426,6 @@ void OverlayWindow::loadData() {
     }
 }
 
-// 模拟鼠标滚轮
-void Win32_MouseScroll(bool up, int amount, int times) {
-    for (int i = 0; i < times; ++i) {
-        Sleep(5); 
-        int wheel_movement = up ? (120 * amount) : (-120 * amount);
-        mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (DWORD)wheel_movement, 0);
-    }
-    Sleep(60);
-}
-
 // 模拟鼠标点击
 void Win32_MouseClick(int x, int y) {
     SetCursorPos(x, y);
@@ -508,98 +433,63 @@ void Win32_MouseClick(int x, int y) {
     mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
 }
 
-// 模拟键盘按键
-void Win32_KeyPress(BYTE vkCode) {
-    keybd_event(vkCode, 0, 0, 0); // 按下
-    Sleep(20);
-    keybd_event(vkCode, 0, KEYEVENTF_KEYUP, 0); // 弹起
+void OverlayWindow::handleAltAction() {
+    if (m_navigationStep != NavigationStep::Idle || !m_mapDetectedVisible) return;
+    const int index = findNearestPointToCursor(100.0);
+    if (index < 0) return;
+    m_navigationWindow = GetForegroundWindow();
+    if (!m_navigationWindow) return;
+
+    // Snapshot coordinates, not a pointer into m_points. The game consumes the
+    // injected wheel events while our overlay retains the user's original zoom.
+    const auto point = pointToScreen(m_points[index]);
+    m_navigationTarget = {std::lround(point.x), std::lround(point.y)};
+    m_navigationWheels = m_mapTransform.stepsToMaxZoom();
+    if (!SetCursorPos(m_navigationTarget.x, m_navigationTarget.y)) return;
+    m_navigationStep = m_navigationWheels ? NavigationStep::Zoom : NavigationStep::Target;
+    m_navigationTimer.start(m_navigationWheels ? 5 : 60);
 }
 
-void OverlayWindow::handleAltAction() {
-    POINT cur;
-    GetCursorPos(&cur);
-    Logger::info("Auto-navigation requested: cursor=({}, {}) overlay=({}, {}, {}) active_points={}",
-        cur.x, cur.y, m_winX, m_winY, m_winSize, m_points.size());
-
-    // 1. 判断是否在地图 UI 范围内
-    if (cur.x >= m_winX && cur.x <= m_winX + m_winSize &&
-        cur.y >= m_winY && cur.y <= m_winY + m_winSize) {
-
-        double min_dist = 99999.0;
-        Point* target = nullptr;
-        MapScreenPoint targetScreen;
-
-        // 2. 寻找最近的资源点
-        for (auto& pt : m_points) {
-            const MapScreenPoint screenPoint = pointToScreen(pt);
-            const double dx = screenPoint.x - cur.x;
-            const double dy = screenPoint.y - cur.y;
-            double d = std::sqrt(dx * dx + dy * dy);
-            if (d < min_dist) {
-                min_dist = d;
-                target = &pt;
-                targetScreen = screenPoint;
-            }
-        }
-
-        // 3. 执行：自动寻路资源 (阈值 100 像素)
-        if (target && min_dist < 100.0) {
-            const int targetX = static_cast<int>(std::lround(targetScreen.x));
-            const int targetY = static_cast<int>(std::lround(targetScreen.y));
-            const MapTransform::State previousTransform = m_mapTransform.captureState();
-            const int zoomSteps = m_mapTransform.stepsToMaxZoom();
-            Logger::info("Starting auto-navigation: id={} type={} target=({}, {}) distance={:.2f} zoom_step={} zoom_steps={}",
-                target->id, target->type, targetX, targetY, min_dist,
-                m_mapTransform.zoomStep(), zoomSteps);
-
-            // Step 1: 模拟滚轮向上滚动到游戏地图最大缩放（当前游戏上限为 32 次）
-            SetCursorPos(targetX, targetY);
-            Logger::debug("Auto-navigation step 1: scrolling at target position, repeats={}", zoomSteps);
-            Win32_MouseScroll(true, 1, zoomSteps);
-            if (zoomSteps > 0) {
-                m_mapTransform.applyWheelSteps(zoomSteps, targetX, targetY);
-                m_backgroundFrameDirty = true;
-                invalidate();
-            }
-
-            // Step 2: 在目标点双击
-            Win32_MouseClick(targetX, targetY);
-            Logger::debug("Auto-navigation step 2: clicked target marker.");
-
-            // Step 3: 等待 100ms
-            Sleep(50);
-
-            // Step 4: 点击确认按钮 (1358, 1207)
-            // 这里是根据 Python 脚本中 const_var.g_地图是否展开判定点 坐标来确定的
-            Win32_MouseClick(ConfigManager::detectorX, ConfigManager::detectorY);
-            Logger::debug("Auto-navigation step 4: clicked confirmation point ({}, {}).",
-                ConfigManager::detectorX, ConfigManager::detectorY);
-            
-            // Step 5: 等待 100ms
-            Sleep(50);
-
-            // Step 6: 点击 ESC 键 (VK_ESCAPE)
-            Win32_KeyPress(VK_ESCAPE);
-            Logger::debug("Auto-navigation step 6: sent Escape key.");
-
-            // 恢复 Alt 操作前的覆盖层缩放，避免自动标记改变用户当前视图。
-            if (zoomSteps > 0) {
-                m_mapTransform.restoreState(previousTransform);
-                m_backgroundFrameDirty = true;
-                invalidate();
-                Logger::debug("Auto-navigation restored overlay transform: zoom_step={}",
-                    previousTransform.zoomStep);
-            }
-
-            Logger::info("Auto-navigation completed successfully for resource id={}", target->id);
-        }
-        else {
-            Logger::warn("Auto-navigation skipped: nearest_marker_found={} nearest_distance={:.2f} threshold=100.00",
-                target != nullptr, min_dist);
-        }
+void OverlayWindow::cancelNavigation() {
+    m_navigationTimer.stop();
+    if (m_navigationStep == NavigationStep::EscapeUp) {
+        keybd_event(VK_ESCAPE, 0, KEYEVENTF_KEYUP, 0);
     }
-    else {
-        Logger::warn("Auto-navigation skipped: cursor is outside the overlay bounds.");
+    m_navigationStep = NavigationStep::Idle;
+}
+
+void OverlayWindow::advanceNavigation() {
+    if (m_navigationStep == NavigationStep::Idle) return;
+    if (!m_mapDetectedVisible || GetForegroundWindow() != m_navigationWindow) {
+        cancelNavigation();
+        return;
+    }
+    switch (m_navigationStep) {
+    case NavigationStep::Zoom:
+        mouse_event(MOUSEEVENTF_WHEEL, 0, 0, WHEEL_DELTA, 0);
+        if (--m_navigationWheels == 0) m_navigationStep = NavigationStep::Target;
+        m_navigationTimer.start(m_navigationWheels ? 5 : 60);
+        break;
+    case NavigationStep::Target:
+        Win32_MouseClick(m_navigationTarget.x, m_navigationTarget.y);
+        m_navigationStep = NavigationStep::Confirm;
+        m_navigationTimer.start(50);
+        break;
+    case NavigationStep::Confirm:
+        Win32_MouseClick(ConfigManager::detectorX, ConfigManager::detectorY);
+        m_navigationStep = NavigationStep::EscapeDown;
+        m_navigationTimer.start(50);
+        break;
+    case NavigationStep::EscapeDown:
+        keybd_event(VK_ESCAPE, 0, 0, 0);
+        m_navigationStep = NavigationStep::EscapeUp;
+        m_navigationTimer.start(20);
+        break;
+    case NavigationStep::EscapeUp:
+        cancelNavigation();
+        break;
+    case NavigationStep::Idle:
+        break;
     }
 }
 
@@ -609,6 +499,7 @@ void OverlayWindow::handleMouseWheel(int wheelDelta, int screenX, int screenY, b
         return;
     }
 
+    cancelNavigation();
     m_wheelRemainder += wheelDelta;
     int wheelSteps = 0;
     while (m_wheelRemainder >= 120) {
@@ -694,7 +585,7 @@ void OverlayWindow::toggleNearestPointExcluded() {
 
 int OverlayWindow::findNearestPointToCursor(double maxDistance) const {
     POINT cur;
-    GetCursorPos(&cur);
+    if (!GetCursorPos(&cur)) return -1;
 
     if (cur.x < m_winX || cur.x > m_winX + m_winSize ||
         cur.y < m_winY || cur.y > m_winY + m_winSize) {
@@ -724,11 +615,16 @@ MapScreenPoint OverlayWindow::pointToScreen(const Point& point) const {
 
 void OverlayWindow::rebuildRoute() {
     m_routeOrder.clear();
-    if (!m_showRoute || m_points.size() < 2) return;
+    const auto revision = ++m_routeRevision;
+    if (!m_showRoute || m_points.size() < 2) {
+        std::lock_guard<std::mutex> lock(m_routeMutex);
+        m_routePending.reset();
+        return;
+    }
 
     // 快照输入数据（工作线程只读快照，避免与主线程数据竞争）
     RouteTask task;
-    task.revision = ++m_routeRevision;
+    task.revision = revision;
     task.coords.reserve(m_points.size());
     task.pointIds.reserve(m_points.size());
     for (const auto& point : m_points) {
@@ -761,6 +657,10 @@ void OverlayWindow::routeWorkerMain() {
             m_routePending.reset();
         }
 
+        auto cancelled = [&]() {
+            return task.revision != m_routeRevision.load(std::memory_order_relaxed);
+        };
+        if (cancelled()) continue;
         // 后台计算路线（最近邻 + 2-opt），不阻塞 UI 线程
         std::vector<size_t> order;
         std::vector<size_t> candidates;
@@ -778,12 +678,13 @@ void OverlayWindow::routeWorkerMain() {
             if (startIndex == (std::numeric_limits<size_t>::max)()) {
                 startIndex = candidates.front();
             }
-            order = BuildNearestNeighborRoute(task.coords, candidates, startIndex);
-            OptimizeRoute2Opt(task.coords, order, ROUTE_OPTIMIZE_BUDGET_MS);
+            order = BuildNearestNeighborRoute(task.coords, candidates, startIndex, cancelled);
+            OptimizeRoute2Opt(task.coords, order, ROUTE_OPTIMIZE_BUDGET_MS, cancelled);
         }
 
         {
             std::lock_guard<std::mutex> lock(m_routeMutex);
+            if (cancelled()) continue;
             m_routeResults.emplace_back(task.revision, std::move(order));
         }
         // 通知主线程收割结果
@@ -799,20 +700,12 @@ void OverlayWindow::pollRouteResult() {
         std::lock_guard<std::mutex> lock(m_routeMutex);
         results.swap(m_routeResults);
     }
-    if (results.empty()) {
-        return;
-    }
-
-    // 只应用与当前 revision 匹配的结果；期间被更新的任务结果直接丢弃
     for (auto& [revision, order] : results) {
-        if (revision != m_routeRevision) {
-            Logger::debug("Route result discarded: stale_revision={} current_revision={}", revision, m_routeRevision);
-            continue;
+        if (revision == m_routeRevision.load()) {
+            m_routeOrder = std::move(order);
+            invalidate();
         }
-        m_routeOrder = std::move(order);
-        Logger::debug("Marker route computed in background: route_points={}", m_routeOrder.size());
     }
-    invalidate();
 }
 
 void OverlayWindow::restoreZoomQuality() {
@@ -820,7 +713,10 @@ void OverlayWindow::restoreZoomQuality() {
         KillTimer(m_hwnd, kZoomQualityTimerId);
     }
     // 若滚动仍在进行（例如快速连续滚轮），保留低质量模式等待下一轮定时器
-    if (GetTickCount64() - m_lastWheelTick < kZoomQualityDelayMs) {
+    const auto elapsed = GetTickCount64() - m_lastWheelTick;
+    if (elapsed < kZoomQualityDelayMs) {
+        if (m_hwnd) SetTimer(m_hwnd, kZoomQualityTimerId,
+            static_cast<UINT>(kZoomQualityDelayMs - elapsed), nullptr);
         return;
     }
     if (!m_lowQualityZoom) {
@@ -828,7 +724,7 @@ void OverlayWindow::restoreZoomQuality() {
     }
     m_lowQualityZoom = false;
     m_backgroundFrameDirty = true;
-    invalidate();
+    if (m_showBackground && m_backgroundOpacity > 0) invalidate(false);
 }
 
 void OverlayWindow::drawRoute(Graphics& g) {
@@ -876,76 +772,43 @@ void OverlayWindow::drawRouteMarkerState(Graphics& g, const Point& pt, int local
     }
 }
 
-Gdiplus::Image* OverlayWindow::GetIcon(std::string type) {
-    // 1. Check if the icon is already in cache to save CPU/IO
-    if (m_iconCache.count(type)) {
-        return m_iconCache[type];
-    }
-
-    // 2. Get the actual filename (e.g., "goldenToad" -> "toad")
-    std::string fileName = GetMappingFileName(type);
-
+Gdiplus::Image* OverlayWindow::GetIcon(const std::string& type) {
+    auto [it, inserted] = m_iconCache.try_emplace(type);
+    if (!inserted) return it->second.get();
     try {
-        // 3. Construct the absolute path
-        // ConfigManager::resourcePath should be the directory containing "icons" folder
-        namespace fs = std::filesystem;
-        fs::path iconPath = fs::u8path(ConfigManager::resourcePath) / "icons" / (fileName + ".png");
-
-        // 4. Load the image using Wide String path (essential for Chinese characters)
-        Gdiplus::Image* img = new Gdiplus::Image(iconPath.wstring().c_str());
-
-        // 5. Check if the image loaded successfully
-        if (img->GetLastStatus() != Gdiplus::Ok) {
-            Logger::warn("Failed to load icon: {} Status: {}", iconPath.string(), (int)img->GetLastStatus());
-            delete img;
-            m_iconCache[type] = nullptr; // Cache the nullptr to avoid re-searching
+        const auto path = fs::u8path(ConfigManager::resourcePath) / "icons" / (GetMappingFileName(type) + ".png");
+        auto image = std::make_unique<Image>(path.c_str());
+        if (image->GetLastStatus() != Ok) {
+            Logger::warn("Failed to load icon: {}", path.string());
             return nullptr;
         }
-
-        // 6. Success: Store in cache and return
-        m_iconCache[type] = img;
-        return img;
-
-    }
-    catch (const std::exception& e) {
+        if (auto scaled = scaledImage(image.get(), kIconSize, kIconSize)) {
+            image = std::move(scaled);
+        }
+        it->second = std::move(image);
+    } catch (const std::exception& e) {
         Logger::error("Error in GetIcon for {}: {}", type, e.what());
-        return nullptr;
     }
+    return it->second.get();
 }
 
 Gdiplus::Image* OverlayWindow::GetZoneImage(const std::string& zoneId) {
-    // 1. 缓存检查
-    if (m_zoneImageCache.count(zoneId)) {
-        return m_zoneImageCache[zoneId];
-    }
-
+    auto [it, inserted] = m_zoneImageCache.try_emplace(zoneId);
+    if (!inserted) return it->second.get();
     try {
-        // 2. 区域图片路径: resources/high_resource_zones/{zoneId}.png
-        //    zoneId 形如 "high_resource_zones/bailiandong"，取最后一段作为文件名
-        std::string fileName = zoneId;
-        const size_t slashPos = zoneId.find_last_of('/');
-        if (slashPos != std::string::npos) {
-            fileName = zoneId.substr(slashPos + 1);
-        }
-
-        namespace fs = std::filesystem;
-        fs::path zonePath = fs::u8path(ConfigManager::resourcePath) / "high_resource_zones" / (fileName + ".png");
-
-        Gdiplus::Image* img = new Gdiplus::Image(zonePath.wstring().c_str());
-        if (img->GetLastStatus() != Gdiplus::Ok) {
-            Logger::warn("Failed to load zone image: {} Status: {}", zonePath.string(), (int)img->GetLastStatus());
-            delete img;
-            m_zoneImageCache[zoneId] = nullptr;
+        const auto name = fs::u8path(zoneId).filename();
+        auto path = fs::u8path(ConfigManager::resourcePath) / "high_resource_zones" / name;
+        path += ".png";
+        auto image = std::make_unique<Image>(path.c_str());
+        if (image->GetLastStatus() != Ok) {
+            Logger::warn("Failed to load zone image: {}", path.string());
             return nullptr;
         }
-
-        m_zoneImageCache[zoneId] = img;
-        return img;
-    }
-    catch (const std::exception& e) {
+        it->second = std::move(image);
+    } catch (const std::exception& e) {
         Logger::error("Error in GetZoneImage for {}: {}", zoneId, e.what());
-        return nullptr;
     }
+    return it->second.get();
 }
 
 bool OverlayWindow::ensureRenderSurface() {
@@ -1067,15 +930,15 @@ bool OverlayWindow::renderBackgroundFrame() {
                 const double clippedBottom = (std::max)(0.0, (std::min)(
                     MapTransform::kMapCoordinateSize, sourceBottom));
 
-                if (clippedRight > clippedLeft && clippedBottom > clippedTop &&
-                    m_bgImg && m_bgImg->GetLastStatus() == Ok) {
+                Image* background = m_tileBackground.background();
+                if (clippedRight > clippedLeft && clippedBottom > clippedTop && background) {
                     const RectF destination(
                         static_cast<REAL>(mapOrigin.x + clippedLeft * mapScale - m_winX),
                         static_cast<REAL>(mapOrigin.y + clippedTop * mapScale - m_winY),
                         static_cast<REAL>((clippedRight - clippedLeft) * mapScale),
                         static_cast<REAL>((clippedBottom - clippedTop) * mapScale));
                     g.DrawImage(
-                        m_bgImg,
+                        background,
                         destination,
                         static_cast<REAL>(clippedLeft),
                         static_cast<REAL>(clippedTop),
@@ -1158,10 +1021,8 @@ bool OverlayWindow::renderBackgroundFrame() {
     return true;
 }
 
-void OverlayWindow::paint(HDC hdc) {
+void OverlayWindow::paint() {
     // 使用 32 位 ARGB DIB，避免颜色键透明破坏半透明 PNG、范围图层和抗锯齿边缘。
-    (void)hdc;
-    m_framePending = false;
     if (!ensureRenderSurface()) {
         return;
     }
@@ -1178,9 +1039,9 @@ void OverlayWindow::paint(HDC hdc) {
         }
 
         // 1. 根据开关决定是否绘制地图
-        if (m_showBackground && (m_tileBackground.hasTiles() ||
-                                 (m_bgImg && m_bgImg->GetLastStatus() == Ok))) {
-            if (renderBackgroundFrame() && m_backgroundOpacity > 0) {
+        if (m_showBackground && m_backgroundOpacity > 0 &&
+            (m_tileBackground.hasTiles() || m_tileBackground.background())) {
+            if (renderBackgroundFrame()) {
                 if (m_backgroundOpacity >= 100) {
                     BitBlt(memDC, 0, 0, m_winSize, m_winSize,
                         m_backgroundDC, 0, 0, SRCCOPY);
@@ -1204,7 +1065,6 @@ void OverlayWindow::paint(HDC hdc) {
 
                 // 2.5 绘制高资源区域（网站同款：区域图片拉伸到包围盒，位于背景与路线之间）
                 for (const auto& zone : m_zones) {
-                    Image* zoneImg = GetZoneImage(zone.id);
                     const MapScreenPoint zoneCenter = m_mapTransform.mapToScreen(zone.mapX, zone.mapY);
                     const int halfW = (std::max)(1, static_cast<int>(std::lround(
                         m_mapTransform.mapLengthToScreen(zone.halfWMap))));
@@ -1215,6 +1075,13 @@ void OverlayWindow::paint(HDC hdc) {
                     if (left >= m_winSize || top >= m_winSize ||
                         left + halfW * 2 <= 0 || top + halfH * 2 <= 0) {
                         continue;
+                    }
+                    Image* zoneImg = GetZoneImage(zone.id);
+                    // Cache only the common base view, avoiding large zoom-dependent bitmaps.
+                    if (zoneImg && m_mapTransform.zoomStep() == 0) {
+                        auto& scaled = m_scaledZones[zone.id];
+                        if (!scaled) scaled = scaledImage(zoneImg, halfW * 2, halfH * 2);
+                        if (scaled) zoneImg = scaled.get();
                     }
                     if (zoneImg) {
                         overlayG.DrawImage(zoneImg, left, top, halfW * 2, halfH * 2);
@@ -1261,7 +1128,7 @@ void OverlayWindow::paint(HDC hdc) {
                 drawRoute(overlayG);
 
                 // 3. 绘制图标 (永远显示)
-                const int drawSize = 24;
+                constexpr int drawSize = kIconSize;
                 for (const auto& pt : m_points) {
                     // 图标指针已在 loadData 时缓存，避免每帧 std::map 查找（性能优化）
                     Image* icon = pt.icon;
@@ -1318,9 +1185,15 @@ void OverlayWindow::paint(HDC hdc) {
 LRESULT CALLBACK OverlayWindow::WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     OverlayWindow* obj = (msg == WM_NCCREATE) ? (OverlayWindow*)((LPCREATESTRUCT)lp)->lpCreateParams : (OverlayWindow*)GetWindowLongPtr(hWnd, GWLP_USERDATA);
     if (msg == WM_NCCREATE) SetWindowLongPtr(hWnd, GWLP_USERDATA, (LONG_PTR)obj);
+    if (msg == kPresentFrame && obj) {
+        obj->m_framePending = false;
+        if (obj->isVisible() && obj->m_renderCompositeDirty) obj->paint();
+        return 0;
+    }
     if (msg == WM_PAINT && obj) {
-        PAINTSTRUCT ps; HDC hdc = BeginPaint(hWnd, &ps);
-        obj->paint(hdc);
+        PAINTSTRUCT ps;
+        BeginPaint(hWnd, &ps);
+        if (obj->isVisible() && obj->m_renderCompositeDirty) obj->paint();
         EndPaint(hWnd, &ps);
         return 0;
     }
@@ -1352,10 +1225,11 @@ void OverlayWindow::pollTileResults() {
     }
 
     m_backgroundFrameDirty = true;
-    invalidate(false);
+    if (m_showBackground && m_backgroundOpacity > 0) invalidate(false);
 }
 
 void OverlayWindow::setVisible(bool visible) {
+    if (!visible) cancelNavigation();
     m_mapDetectedVisible = visible;
     Logger::info("Overlay detected map visibility changed: detected={} always_visible={} effective={}",
         m_mapDetectedVisible, m_alwaysVisible, m_mapDetectedVisible || m_alwaysVisible);
@@ -1399,13 +1273,17 @@ void OverlayWindow::updateVisibility() {
         shouldBeVisible, m_mapDetectedVisible, m_alwaysVisible, static_cast<const void*>(m_hwnd));
     ShowWindow(m_hwnd, shouldBeVisible ? SW_SHOW : SW_HIDE);
     if (shouldBeVisible) {
-        m_mapTransform.reset(m_winX, m_winY, m_winSize);
-        m_backgroundFrameDirty = true;
+        if (m_mapTransform.zoomStep() != 0 || m_lowQualityZoom) {
+            m_mapTransform.reset(m_winX, m_winY, m_winSize);
+            m_lowQualityZoom = false;
+            m_backgroundFrameDirty = true;
+            m_overlayFrameDirty = true;
+            m_renderCompositeDirty = true;
+        }
         m_wheelRemainder = 0;
-        // 逐像素 Alpha 窗口不会因为 ShowWindow 自动提交最新帧，显示前主动刷新首帧。
-        m_framePending = false;
-        invalidate();
-        UpdateWindow(m_hwnd);
+        // Layered windows can have an empty update region on show. Submit the
+        // first frame directly, reusing the composite when the view is unchanged.
+        paint();
     }
 }
 
@@ -1415,8 +1293,9 @@ bool OverlayWindow::isVisible() {
 
 void OverlayWindow::setShowBackground(bool show) {
     Logger::info("Overlay background visibility changed: show={} map_id={} background_loaded={}",
-        show, m_currentMapId, m_bgImg != nullptr);
+        show, m_currentMapId, m_tileBackground.background() != nullptr);
     m_showBackground = show;
+    requestBackground();
     invalidate(false);
 }
 
@@ -1429,6 +1308,7 @@ void OverlayWindow::setBackgroundOpacity(int opacityPercent) {
     Logger::info("Overlay background opacity changed: previous={} current={} map_id={}",
         m_backgroundOpacity, clampedOpacity, m_currentMapId);
     m_backgroundOpacity = clampedOpacity;
+    requestBackground();
     invalidate(false);
 }
 
@@ -1443,6 +1323,7 @@ void OverlayWindow::setMapZoomEnabled(bool enabled) {
     m_wheelRemainder = 0;
 
     if (!enabled) {
+        cancelNavigation();
         m_mapTransform.reset(m_winX, m_winY, m_winSize);
         m_backgroundFrameDirty = true;
         invalidate();
@@ -1456,8 +1337,9 @@ void OverlayWindow::invalidate(bool contentDirty) {
     // 任何重绘请求都需要重新合成 renderDC（背景开关/透明度/内容变化），
     // 系统重绘（无 invalidate 调用）则跳过合成直接复用 renderDC。
     m_renderCompositeDirty = true;
-    if (m_hwnd && !m_framePending) {
-        m_framePending = true;
-        InvalidateRect(m_hwnd, nullptr, FALSE);
+    if (isVisible() && !m_framePending) {
+        // Coalesce requests without depending on a nonempty WM_PAINT region.
+        m_framePending = PostMessageW(m_hwnd, kPresentFrame, 0, 0) != FALSE;
+        if (!m_framePending) InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 }

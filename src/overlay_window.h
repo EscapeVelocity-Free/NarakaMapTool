@@ -6,12 +6,14 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <memory>
 #include <set>
 #include <optional>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
-#include "nlohmann/json.hpp"
+#include <atomic>
+#include <QTimer>
 #include "map_transform.h"
 #include "map_tile_background.h"
 
@@ -26,9 +28,8 @@ public:
     ~OverlayWindow();
 
     void init(HINSTANCE hInst);
-    void setMap(const std::string& mapId, const std::string& mapName);
-    void setMapLayer(int layer);
-    void updateResources(const std::vector<std::string>& keys);
+    void updateSelection(const std::string& mapId, const std::string& mapName, int layer,
+        const std::vector<std::string>& keys);
     void handleAltAction();
     void handleMouseWheel(int wheelDelta, int screenX, int screenY, bool injected);
     void toggleRouteVisible();
@@ -46,12 +47,14 @@ private:
     struct Point;
 
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
-    void paint(HDC hdc);
+    void paint();
     void loadData();
-    void loadMapBackground();
-    Gdiplus::Image* GetIcon(std::string type);
+    void requestBackground();
+    Gdiplus::Image* GetIcon(const std::string& type);
     Gdiplus::Image* GetZoneImage(const std::string& zoneId);
     void clearZoneImageCache();
+    void advanceNavigation();
+    void cancelNavigation();
     void rebuildRoute();
     void pollRouteResult();
     void pollTileResults();
@@ -66,11 +69,17 @@ private:
     void updateVisibility();
     void invalidate(bool contentDirty = true);
 
+    enum class NavigationStep { Idle, Zoom, Target, Confirm, EscapeDown, EscapeUp };
+    QTimer m_navigationTimer;
+    NavigationStep m_navigationStep = NavigationStep::Idle;
+    HWND m_navigationWindow = nullptr;
+    POINT m_navigationTarget{};
+    int m_navigationWheels = 0;
+
     HWND m_hwnd;
     ULONG_PTR m_gdiToken;
 
     std::string m_currentMapId;
-    std::string m_currentMapName; // 当前地图名称
     int m_currentLayer = 0;
     std::vector<std::string> m_activeKeys;
 
@@ -95,9 +104,9 @@ private:
     std::vector<size_t> m_routeOrder;
     std::set<std::string> m_excludedPointIds;
     std::string m_routeStartId;
-    std::map<std::string, Gdiplus::Image*> m_iconCache;
-    std::map<std::string, Gdiplus::Image*> m_zoneImageCache;
-    Gdiplus::Image* m_bgImg;
+    std::map<std::string, std::unique_ptr<Gdiplus::Image>> m_iconCache;
+    std::map<std::string, std::unique_ptr<Gdiplus::Image>> m_zoneImageCache;
+    std::map<std::string, std::unique_ptr<Gdiplus::Bitmap>> m_scaledZones;
 
     int m_winX;
     int m_winY;
@@ -144,7 +153,7 @@ private:
         std::string startId;
     };
     void routeWorkerMain();
-    uint64_t m_routeRevision = 0;
+    std::atomic<uint64_t> m_routeRevision{0};
     std::mutex m_routeMutex;
     std::condition_variable m_routeCv;
     std::optional<RouteTask> m_routePending; // 单槽任务：新任务直接覆盖旧任务（可取消）

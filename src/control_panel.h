@@ -29,12 +29,9 @@ public:
     void setQuickPanelHotkeyStatus(const QString& message, bool isError);
 
 signals:
-    // 切换地图信号，参数为 (mapId, mapName)
-    void mapChanged(const std::string& mapId, const std::string& mapName);
-    // 切换大风歌楼层信号，0 为地表层，1 为地下层
-    void layerChanged(int layer);
-    // 资源勾选信号
-    void selectionChanged(const std::vector<std::string>& selectedKeys);
+    // Emit the map, layer and filtered resources as a single snapshot.
+    void selectionChanged(const std::vector<std::string>& selectedKeys,
+        const std::string& mapId, const std::string& mapName, int layer);
     void toggleBackground(bool show);
     void backgroundOpacityChanged(int opacityPercent);
     void toggleMapZoom(bool enabled);
@@ -83,7 +80,7 @@ private:
 
     std::map<QAbstractButton*, ResourceBinding> m_resourceButtons;
     std::vector<ResourceSectionView> m_resourceSections;
-    ResourceCatalog m_resourceCatalog;
+    const ResourceCatalog& m_resourceCatalog;
     QComboBox* m_mapCombo = nullptr;
     QFrame* m_banner = nullptr;
     QWidget* m_layerField = nullptr;

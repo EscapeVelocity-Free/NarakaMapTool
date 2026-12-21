@@ -30,7 +30,6 @@
 #include <windows.h>
 #include <gdiplus.h>
 
-#include <filesystem>
 #include <sstream>
 #include <set>
 #include <utility>
@@ -208,7 +207,9 @@ public:
     using QFrame::QFrame;
 
     void setButtons(QGridLayout* grid, std::vector<QPushButton*> buttons) {
+        if (m_grid == grid && m_buttons == buttons) return;
         m_grid = grid;
+        m_columns = 0;
         m_buttons = std::move(buttons);
         arrangeButtons();
     }
@@ -232,6 +233,8 @@ private:
         }
         const int gap = m_grid->horizontalSpacing();
         const int columns = qMax(1, (available + gap) / (cellWidth + gap));
+        if (columns == m_columns) return;
+        m_columns = columns;
         while (auto* item = m_grid->takeAt(0)) {
             delete item;
         }
@@ -246,6 +249,7 @@ private:
     }
 
     QGridLayout* m_grid = nullptr;
+    int m_columns = 0;
     std::vector<QPushButton*> m_buttons;
 };
 
@@ -271,7 +275,7 @@ std::string JoinResourceKeys(const std::vector<std::string>& keys) {
 
 ControlPanel::ControlPanel(QWidget* parent)
     : QWidget(parent),
-      m_resourceCatalog((std::filesystem::path(ConfigManager::resourcePath) / "resources_naraka.json").string()) {
+      m_resourceCatalog(ResourceCatalog::shared()) {
     setupWindow();
     setupStyle();
 
@@ -302,7 +306,7 @@ ControlPanel::ControlPanel(QWidget* parent)
         m_showBorderBox, m_quickPanelEnabledBox, m_quickPanelHotkeyEdit);
     updateLayerSelectorVisibility();
     refreshResourceVisibility();
-    QTimer::singleShot(100, this, &ControlPanel::notifySelectionChanged);
+    QTimer::singleShot(0, this, &ControlPanel::notifySelectionChanged);
     Logger::info("Control panel initialized: resource_controls={} sections={} catalog_loaded={} default_map_id={}",
         m_resourceButtons.size(), m_resourceSections.size(), m_resourceCatalog.isLoaded(),
         m_mapCombo->currentData().toString().toStdString());
@@ -945,9 +949,7 @@ void ControlPanel::connectActions(QPushButton* selectAllButton, QPushButton* cle
         }
         Logger::info("Control panel map selection changed: id={} name={}",
             m_mapCombo->currentData().toString().toStdString(), m_mapCombo->currentText().toStdString());
-        emit mapChanged(m_mapCombo->currentData().toString().toStdString(), m_mapCombo->currentText().toStdString());
         updateLayerSelectorVisibility();
-        emit layerChanged(0);
         refreshResourceVisibility();
         notifySelectionChanged();
     });
@@ -960,7 +962,6 @@ void ControlPanel::connectActions(QPushButton* selectAllButton, QPushButton* cle
         Logger::info("Control panel layer selection changed: map_id={} layer={} name={}",
             m_mapCombo->currentData().toString().toStdString(), layer,
             m_layerCombo->currentText().toStdString());
-        emit layerChanged(layer);
         refreshResourceVisibility();
         notifySelectionChanged();
     });
@@ -1093,5 +1094,6 @@ void ControlPanel::notifySelectionChanged() {
             QString::fromUtf8("已显示 %1 / %2").arg(selected.size()).arg(availableCount));
     }
     Logger::info("Control panel resource selection changed: count={} keys=[{}]", selected.size(), JoinResourceKeys(selected));
-    emit selectionChanged(selected);
+    emit selectionChanged(selected, m_mapCombo->currentData().toString().toStdString(),
+        m_mapCombo->currentText().toStdString(), currentLayer());
 }

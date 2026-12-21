@@ -3,13 +3,15 @@
 
 #include <QObject>
 #include <QTimer>
-#include <vector>
+#include <QThread>
+#include <atomic>
 #include <windows.h>
 
 class MapStatusDetector : public QObject {
     Q_OBJECT
 public:
     explicit MapStatusDetector(QObject* parent = nullptr);
+    ~MapStatusDetector() override;
     void setShortcutHandlingSuspended(bool suspended);
 
 signals:
@@ -24,11 +26,13 @@ private slots:
     void processTick(); // 定时器触发的检测函数
 
 private:
-    bool isPixelAreaWhite(int radius);
+    void sampleMap(int x, int y);
     bool isKeyPressedOnce(int vk, bool& wasPressed);
     void clearRouteKeyStates();
 
     QTimer* m_timer;
+    QThread* m_sampler;
+    std::atomic<bool> m_confirmedOpen{false};
     bool m_isMapOpen = false;
     bool m_altWasPressed = false;
     bool m_routeToggleWasPressed = false;
@@ -37,9 +41,8 @@ private:
     bool m_routeResetWasPressed = false;
     bool m_shortcutHandlingSuspended = false;
 
-    int m_whiteCount = 0;
-    int m_blackCount = 0;
-    const int THRESHOLD = 3; // 连续检测阈值
+    static constexpr int THRESHOLD = 3;
+    static constexpr int kIntervalMs = 30;
 };
 
 #endif

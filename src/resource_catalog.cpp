@@ -1,9 +1,10 @@
 #include "resource_catalog.h"
 
+#include <filesystem>
 #include <fstream>
 #include <utility>
 
-#include <nlohmann/json.hpp>
+#include "config_manager.h"
 
 #include "logger.h"
 
@@ -35,6 +36,12 @@ int ReadLayer(const Json& marker) {
 
 ResourceCatalog::ResourceCatalog(std::string dataPath) : m_dataPath(std::move(dataPath)) {
     reload();
+}
+
+const ResourceCatalog& ResourceCatalog::shared() {
+    static const ResourceCatalog catalog(
+        (std::filesystem::u8path(ConfigManager::resourcePath) / "resources_naraka.json").string());
+    return catalog;
 }
 
 bool ResourceCatalog::reload() {
@@ -85,6 +92,7 @@ bool ResourceCatalog::reload() {
             }
         }
 
+        m_data = std::move(document);
         m_counts = std::move(counts);
         m_loaded = true;
         Logger::info("Resource catalog loaded: path={} maps={} resource_types={} points={}",

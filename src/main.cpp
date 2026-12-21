@@ -48,11 +48,14 @@ int main(int argc, char* argv[]) {
     // 1. 创建组件
     OverlayWindow overlay;
     overlay.init(GetModuleHandle(NULL));
-    overlay.setMap("2", "龙隐洞天");
-    overlay.setVisible(false); // 初始隐藏
-    Logger::info("Overlay initialized with default map id=2 name=龙隐洞天 and hidden state.");
 
     ControlPanel panel;
+    // UI -> Overlay (更新地图和资源)
+    QObject::connect(&panel, &ControlPanel::selectionChanged,
+        [&](const std::vector<std::string>& keys, const std::string& id, const std::string& name, int layer) {
+            overlay.updateSelection(id, name, layer, keys);
+        });
+
     panel.show();
     Logger::info("Control panel created and shown.");
     QTimer::singleShot(0, &panel, [&panel]() {
@@ -126,20 +129,6 @@ int main(int argc, char* argv[]) {
             panel.setQuickPanelHotkeyStatus(error, true);
             ConfigManager::saveQuickPanelSettings(false,
                 quickPanelHotkey.shortcut().toString(QKeySequence::PortableText).toStdString());
-        });
-
-    // UI -> Overlay (更新地图和资源)
-    QObject::connect(&panel, &ControlPanel::mapChanged, [&](const std::string& id, const std::string& name) {
-        Logger::info("Main bridge received map change: id={} name={}", id, name);
-        overlay.setMap(id, name);
-        });
-    QObject::connect(&panel, &ControlPanel::layerChanged, [&](int layer) {
-        Logger::info("Main bridge received map layer change: layer={}", layer);
-        overlay.setMapLayer(layer);
-        });
-    QObject::connect(&panel, &ControlPanel::selectionChanged, [&](const std::vector<std::string>& keys) {
-        Logger::info("Main bridge received resource selection update: key_count={}", keys.size());
-        overlay.updateResources(keys);
         });
 
     // Detector -> Overlay (控制显示与标记)

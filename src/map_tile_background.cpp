@@ -10,17 +10,52 @@
 namespace fs = std::filesystem;
 using namespace Gdiplus;
 
+namespace {
+// Keep at most 128 MiB of decoded 256x256 tiles, in addition to the base image.
+constexpr std::size_t kTileBudget = 128u * 1024 * 1024;
+constexpr std::size_t kTileBytes = MapTileBackground::kTileSize * MapTileBackground::kTileSize * 4;
+
+fs::path resolvePath(fs::path path) {
+    std::error_code error;
+    if (fs::exists(path, error)) return path;
+    const auto preferred = path.extension();
+    for (const auto* extension : {L".png", L".jpg", L".jpeg"}) {
+        if (preferred == extension) continue;
+        path.replace_extension(extension);
+        if (fs::exists(path, error)) return path;
+    }
+    return {};
+}
+
+// Materialize pixels on the worker. Image::FromFile alone can defer decoding
+// until the first DrawImage on the UI thread and keeps the source file open.
+MapTileBackground::TileImage decode(const fs::path& path, bool tile) {
+    if (path.empty()) return {};
+    Image source(path.c_str());
+    if (source.GetLastStatus() != Ok) return {};
+    const auto width = source.GetWidth();
+    const auto height = source.GetHeight();
+    if (tile && (width != MapTileBackground::kTileSize || height != MapTileBackground::kTileSize)) {
+        Logger::warn("Unexpected tile size: {}x{}", width, height);
+        return {};
+    }
+    auto pixels = std::make_shared<Bitmap>(width, height, PixelFormat32bppPARGB);
+    if (pixels->GetLastStatus() != Ok) return {};
+    Graphics g(pixels.get());
+    g.SetCompositingMode(CompositingModeSourceCopy);
+    g.SetInterpolationMode(InterpolationModeNearestNeighbor);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    if (g.DrawImage(&source, 0, 0, static_cast<int>(width), static_cast<int>(height)) != Ok) return {};
+    return pixels;
+}
+}
+
 MapTileBackground::MapTileBackground(std::size_t cacheCapacity)
-    : m_cacheCapacity((std::max)(1u, static_cast<unsigned int>(cacheCapacity))) {}
+    : m_cacheCapacity(std::clamp(cacheCapacity, std::size_t{1}, kTileBudget / kTileBytes)) {}
 
 MapTileBackground::~MapTileBackground() {
     stop();
-
-    // GDI+ images must be released before GdiplusShutdown is called by the
-    // owner. The normal owner lifecycle calls this while GDI+ is still alive.
-    m_cache.clear();
-    m_lru.clear();
-    m_completed.clear();
+    clearCache();
 }
 
 void MapTileBackground::start() {
@@ -41,6 +76,7 @@ void MapTileBackground::stop() {
             return;
         }
         m_stop = true;
+        m_mapRequest.reset();
         m_pending.clear();
         m_queuedKeys.clear();
         m_inFlightKeys.clear();
@@ -62,35 +98,38 @@ void MapTileBackground::setRootPath(const fs::path& rootPath) {
 }
 
 void MapTileBackground::setMap(const std::string& mapId, int layer) {
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        ++m_generation;
-        m_pending.clear();
-        m_queuedKeys.clear();
-        m_inFlightKeys.clear();
-        m_completed.clear();
-        m_viewportRevision = 0;
-        m_viewportZoom = -1;
-        m_viewportFirstX = -1;
-        m_viewportLastX = -1;
-        m_viewportFirstY = -1;
-        m_viewportLastY = -1;
-    }
-
+    clearCache();
     m_mapId = mapId;
     m_layer = layer;
-    m_cache.clear();
-    m_lru.clear();
-    refreshAvailableZooms();
+}
 
-    Logger::info("Map tile context changed: map_id={} layer={} available_zooms={} max_zoom={} cache_cleared=true",
-        m_mapId, m_layer, m_availableZooms.size(), m_maxZoom);
+void MapTileBackground::requestBackground(const fs::path& file) {
+    if (m_requested) return;
+    const auto base = m_rootPath / "tiles" / m_mapId;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_mapRequest = MapRequest{m_generation, file, base / (m_layer == 1 ? "underground" : "surface"),
+            m_layer == 0 ? base : fs::path{}};
+    }
+    m_requested = true;
+    m_cv.notify_one();
 }
 
 void MapTileBackground::clearCache() {
     m_cache.clear();
     m_lru.clear();
+    m_background.reset();
+    m_requested = false;
+    m_levels.clear();
+    m_maxZoom = -1;
+    m_viewportZoom = -1;
     std::lock_guard<std::mutex> lock(m_mutex);
+    ++m_generation;
+    m_mapRequest.reset();
+    m_mapResult.reset();
+    m_pending.clear();
+    m_inFlightKeys.clear();
+    m_queuedKeys.clear();
     m_completed.clear();
 }
 
@@ -108,7 +147,6 @@ void MapTileBackground::beginViewportRequest(
     m_viewportLastX = lastX;
     m_viewportFirstY = firstY;
     m_viewportLastY = lastY;
-    ++m_viewportRevision;
     m_pending.clear();
     m_queuedKeys.clear();
 }
@@ -122,20 +160,17 @@ void MapTileBackground::request(const TileKey& key) {
         return;
     }
 
-    TileRequest request;
-    request.key = key;
-    request.path = tilePathFor(key);
-
+    const auto level = std::find_if(m_levels.begin(), m_levels.end(),
+        [&](const Level& source) { return source.zoom == key.zoom; });
+    if (level == m_levels.end()) return;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        request.generation = m_generation;
-        request.viewportRevision = m_viewportRevision;
-        const RequestKey requestKey{request.generation, key};
-        if (m_queuedKeys.count(requestKey) != 0 || m_inFlightKeys.count(requestKey) != 0) {
-            return;
-        }
-        m_queuedKeys.insert(requestKey);
-        m_pending.emplace_back(std::move(request));
+        const RequestKey requestKey{m_generation, key};
+        if (m_inFlightKeys.count(requestKey) || !m_queuedKeys.insert(requestKey).second) return;
+        const auto relative = fs::path(std::to_string(key.x)) /
+            (std::to_string(key.y) + level->extension.string());
+        m_pending.push_back({key, m_generation, level->directory / relative,
+            level->legacyDirectory.empty() ? fs::path{} : level->legacyDirectory / relative});
     }
     m_cv.notify_one();
 }
@@ -158,10 +193,12 @@ bool MapTileBackground::isCached(const TileKey& key) const {
 std::size_t MapTileBackground::drainCompleted() {
     std::deque<TileResult> results;
     std::uint64_t currentGeneration = 0;
+    std::optional<MapResult> map;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         currentGeneration = m_generation;
         results.swap(m_completed);
+        map.swap(m_mapResult);
         for (const auto& result : results) {
             const RequestKey requestKey{result.generation, result.key};
             m_queuedKeys.erase(requestKey);
@@ -170,6 +207,12 @@ std::size_t MapTileBackground::drainCompleted() {
     }
 
     std::size_t applied = 0;
+    if (map && map->generation == currentGeneration) {
+        m_background = std::move(map->background);
+        m_levels = std::move(map->levels);
+        m_maxZoom = m_levels.empty() ? -1 : m_levels.back().zoom;
+        ++applied;
+    }
     for (const auto& result : results) {
         if (result.generation != currentGeneration) {
             continue;
@@ -185,7 +228,7 @@ std::size_t MapTileBackground::drainCompleted() {
     bool hasMoreResults = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        hasMoreResults = !m_completed.empty();
+        hasMoreResults = m_mapResult || !m_completed.empty();
     }
     if (hasMoreResults) {
         notifyMainThread();
@@ -195,7 +238,7 @@ std::size_t MapTileBackground::drainCompleted() {
         m_resultsSinceLastLog += applied;
         const ULONGLONG now = GetTickCount64();
         if (m_lastResultsLogTick == 0 || now - m_lastResultsLogTick >= 1000) {
-            Logger::debug("Map tile results applied: count={} cache_size={} map_id={} layer={}",
+            Logger::debug("Map background results applied: count={} cache_size={} map_id={} layer={}",
                 m_resultsSinceLastLog, m_cache.size(), m_mapId, m_layer);
             m_lastResultsLogTick = now;
             m_resultsSinceLastLog = 0;
@@ -205,7 +248,7 @@ std::size_t MapTileBackground::drainCompleted() {
 }
 
 int MapTileBackground::preferredZoom(double mapScreenSize) const {
-    if (m_maxZoom < 0 || m_availableZooms.empty()) {
+    if (m_levels.empty()) {
         return -1;
     }
 
@@ -215,9 +258,9 @@ int MapTileBackground::preferredZoom(double mapScreenSize) const {
     int desiredZoom = static_cast<int>(std::ceil(std::log2(safeSize))) - 8;
     desiredZoom = (std::max)(0, (std::min)(kMaxSupportedZoom, desiredZoom));
 
-    for (int availableZoom : m_availableZooms) {
-        if (availableZoom >= desiredZoom) {
-            return availableZoom;
+    for (const auto& level : m_levels) {
+        if (level.zoom >= desiredZoom) {
+            return level.zoom;
         }
     }
     return m_maxZoom;
@@ -237,43 +280,40 @@ std::size_t MapTileBackground::cachedTileCount() const {
 
 void MapTileBackground::workerMain() {
     for (;;) {
-        TileRequest request;
+        TileRequest request{};
+        std::optional<MapRequest> map;
         {
             std::unique_lock<std::mutex> lock(m_mutex);
-            m_cv.wait(lock, [this]() { return m_stop || !m_pending.empty(); });
-            if (m_stop && m_pending.empty()) {
-                return;
-            }
-
-            request = std::move(m_pending.front());
-            m_pending.pop_front();
-            const RequestKey requestKey{request.generation, request.key};
-            m_queuedKeys.erase(requestKey);
-            m_inFlightKeys.insert(requestKey);
-        }
-
-        TileImage image;
-        try {
-            const fs::path path = resolveTilePath(request.path);
-            if (fs::exists(path)) {
-                Image* rawImage = Image::FromFile(path.wstring().c_str());
-                if (rawImage && rawImage->GetLastStatus() == Ok) {
-                    image.reset(rawImage);
-                }
-                else {
-                    delete rawImage;
-                }
+            m_cv.wait(lock, [this]() { return m_stop || m_mapRequest || !m_pending.empty(); });
+            if (m_stop) return;
+            if (m_mapRequest) {
+                map.swap(m_mapRequest);
+            } else {
+                request = std::move(m_pending.front());
+                m_pending.pop_front();
+                const RequestKey key{request.generation, request.key};
+                m_queuedKeys.erase(key);
+                m_inFlightKeys.insert(key);
             }
         }
-        catch (const std::exception& e) {
-            Logger::warn("Map tile decode failed: path={} error={}", request.path.string(), e.what());
-        }
 
-        {
+        if (map) {
+            auto result = loadMap(*map);
             std::lock_guard<std::mutex> lock(m_mutex);
-            if (!m_stop) {
-                m_completed.push_back(TileResult{request.key, request.generation, std::move(image)});
+            if (m_stop || result.generation != m_generation) continue;
+            m_mapResult = std::move(result);
+        } else {
+            TileImage image;
+            try {
+                auto path = resolvePath(request.path);
+                if (path.empty() && !request.legacyPath.empty()) path = resolvePath(request.legacyPath);
+                image = decode(path, true);
+            } catch (const std::exception& e) {
+                Logger::warn("Map tile decode failed: {}", e.what());
             }
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_stop || request.generation != m_generation) continue;
+            m_completed.push_back({request.key, request.generation, std::move(image)});
         }
         notifyMainThread();
     }
@@ -309,92 +349,21 @@ void MapTileBackground::cacheResult(const TileResult& result) {
     }
 }
 
-fs::path MapTileBackground::tilePathFor(const TileKey& key) const {
-    const std::string layerName = m_layer == 1 ? "underground" : "surface";
-    const fs::path layeredPath = m_rootPath / "tiles" / m_mapId / layerName /
-        std::to_string(key.zoom) / std::to_string(key.x) / (std::to_string(key.y) + ".png");
-    if (fs::exists(layeredPath)) {
-        return layeredPath;
-    }
-
-    // The scraper may store runtime tiles as JPG. Do not use tileExists here:
-    // it intentionally accepts alternate extensions, but returning the PNG
-    // candidate after finding a JPG would make the decoder open a nonexistent
-    // file and silently force the low-resolution background fallback.
-    fs::path jpgPath = layeredPath;
-    jpgPath.replace_extension(".jpg");
-    if (fs::exists(jpgPath)) {
-        return jpgPath;
-    }
-    fs::path jpegPath = layeredPath;
-    jpegPath.replace_extension(".jpeg");
-    if (fs::exists(jpegPath)) {
-        return jpegPath;
-    }
-
-    // Keep compatibility with the first generation of the scraper, which did
-    // not include a surface directory for single-layer maps.
-    if (m_layer == 0) {
-        const fs::path legacyPath = m_rootPath / "tiles" / m_mapId / std::to_string(key.zoom) /
-            std::to_string(key.x) / (std::to_string(key.y) + ".png");
-        if (fs::exists(legacyPath)) {
-            return legacyPath;
+MapTileBackground::MapResult MapTileBackground::loadMap(const MapRequest& request) {
+    MapResult result{request.generation, {}, {}};
+    try {
+        result.background = decode(request.file, false);
+        if (!result.background) Logger::warn("Map base image unavailable.");
+        for (int zoom = 0; zoom <= kMaxSupportedZoom; ++zoom) {
+            const auto folder = std::to_string(zoom);
+            const auto directory = request.directory / folder;
+            const auto legacy = request.legacyDirectory.empty() ? fs::path{} : request.legacyDirectory / folder;
+            auto first = resolvePath(directory / "0" / "0.png");
+            if (first.empty() && !legacy.empty()) first = resolvePath(legacy / "0" / "0.png");
+            if (!first.empty()) result.levels.push_back({zoom, directory, legacy, first.extension()});
         }
-        fs::path legacyJpgPath = legacyPath;
-        legacyJpgPath.replace_extension(".jpg");
-        if (fs::exists(legacyJpgPath)) {
-            return legacyJpgPath;
-        }
-        fs::path legacyJpegPath = legacyPath;
-        legacyJpegPath.replace_extension(".jpeg");
-        if (fs::exists(legacyJpegPath)) {
-            return legacyJpegPath;
-        }
+    } catch (const std::exception& e) {
+        Logger::warn("Map background load failed: {}", e.what());
     }
-    return layeredPath;
-}
-
-fs::path MapTileBackground::resolveTilePath(const fs::path& basePath) const {
-    std::error_code error;
-    if (fs::exists(basePath, error)) {
-        return basePath;
-    }
-    fs::path jpgPath = basePath;
-    jpgPath.replace_extension(".jpg");
-    if (fs::exists(jpgPath, error)) {
-        return jpgPath;
-    }
-    fs::path jpegPath = basePath;
-    jpegPath.replace_extension(".jpeg");
-    if (fs::exists(jpegPath, error)) {
-        return jpegPath;
-    }
-    return basePath;
-}
-
-bool MapTileBackground::tileExists(const fs::path& basePath) const {
-    std::error_code error;
-    if (fs::exists(basePath, error)) {
-        return true;
-    }
-
-    fs::path jpgPath = basePath;
-    jpgPath.replace_extension(".jpg");
-    if (fs::exists(jpgPath, error)) {
-        return true;
-    }
-    fs::path jpegPath = basePath;
-    jpegPath.replace_extension(".jpeg");
-    return fs::exists(jpegPath, error);
-}
-
-void MapTileBackground::refreshAvailableZooms() {
-    m_availableZooms.clear();
-    for (int zoom = 0; zoom <= kMaxSupportedZoom; ++zoom) {
-        const TileKey firstTile{zoom, 0, 0};
-        if (tileExists(tilePathFor(firstTile))) {
-            m_availableZooms.push_back(zoom);
-        }
-    }
-    m_maxZoom = m_availableZooms.empty() ? -1 : m_availableZooms.back();
+    return result;
 }
