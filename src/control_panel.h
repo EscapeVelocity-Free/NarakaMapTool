@@ -15,7 +15,6 @@
 #include "resource_catalog.h"
 
 class QLabel;
-class QLayout;
 class QGridLayout;
 class QEvent;
 class QKeySequenceEdit;
@@ -47,17 +46,17 @@ signals:
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
 
 private:
     struct ResourceItem;
     struct ResourceGroup;
     struct ResourceBinding {
         std::string key;
-        std::string displayName;
     };
     struct ResourceSectionView {
         QFrame* card;
-        QLayout* layout;
+        QGridLayout* layout;
         std::vector<QPushButton*> buttons;
     };
 
@@ -68,9 +67,8 @@ private:
     QFrame* createControlSidebar();
     QWidget* createResourcePanel();
     QFrame* createResourceSection(const ResourceGroup& group);
-    QPushButton* createResourceChip(const ResourceItem& item);
+    QPushButton* createResourceChip(const ResourceItem& item, QWidget* parent);
     QPushButton* createCommandButton(const QString& text, const QString& objectName);
-    void applyCardShadow(QFrame* card);
     void connectActions(QPushButton* selectAllButton, QPushButton* clearAllButton,
         QCheckBox* showBackgroundBox, QSlider* backgroundOpacitySlider, QLabel* opacityValueLabel,
         QCheckBox* allowMapZoomBox, QCheckBox* alwaysVisibleBox, QCheckBox* showBorderBox,
@@ -87,6 +85,7 @@ private:
     std::vector<ResourceSectionView> m_resourceSections;
     ResourceCatalog m_resourceCatalog;
     QComboBox* m_mapCombo = nullptr;
+    QFrame* m_banner = nullptr;
     QWidget* m_layerField = nullptr;
     QLabel* m_layerLabel = nullptr;
     QComboBox* m_layerCombo = nullptr;

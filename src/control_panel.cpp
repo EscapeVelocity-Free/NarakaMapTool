@@ -3,16 +3,21 @@
 #include <QAbstractButton>
 #include <QCheckBox>
 #include <QColor>
+#include <QDir>
 #include <QEvent>
 #include <QGridLayout>
-#include <QGraphicsDropShadowEffect>
 #include <QHBoxLayout>
+#include <QIcon>
+#include <QImage>
 #include <QKeySequenceEdit>
 #include <QLabel>
 #include <QLayout>
-#include <QLayoutItem>
 #include <QLineEdit>
+#include <QPainter>
+#include <QPainterPath>
 #include <QRect>
+#include <QResizeEvent>
+#include <QScreen>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSize>
@@ -22,8 +27,10 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <windows.h>
+#include <gdiplus.h>
+
 #include <filesystem>
-#include <algorithm>
 #include <sstream>
 #include <set>
 #include <utility>
@@ -32,6 +39,9 @@
 #include "logger.h"
 
 #pragma execution_character_set("utf-8")
+
+// Use the overlay's existing key-to-icon mapping for the panel as well.
+std::string GetMappingFileName(std::string type);
 
 struct ControlPanel::ResourceItem {
     const char* name;
@@ -45,143 +55,198 @@ struct ControlPanel::ResourceGroup {
 };
 
 namespace {
-constexpr int kSingleCategoryMaxWidth = 820;
-constexpr int kSingleCategoryMinWidth = 760;
+QString resourceFile(const QString& name) {
+    return QDir(QString::fromStdString(ConfigManager::resourcePath)).filePath(name);
+}
 
-class ChipFlowLayout final : public QLayout {
-public:
-    explicit ChipFlowLayout(QWidget* parent = nullptr) : QLayout(parent) {
-        setSpacing(8);
-    }
-
-    ~ChipFlowLayout() override {
-        while (auto* item = takeAt(0)) {
-            delete item;
-        }
-    }
-
-    void addItem(QLayoutItem* item) override {
-        m_items.push_back(item);
-    }
-
-    int count() const override {
-        return static_cast<int>(m_items.size());
-    }
-
-    QLayoutItem* itemAt(int index) const override {
-        if (index < 0 || index >= count()) {
-            return nullptr;
-        }
-        return m_items[static_cast<std::size_t>(index)];
-    }
-
-    QLayoutItem* takeAt(int index) override {
-        if (index < 0 || index >= count()) {
-            return nullptr;
-        }
-        auto item = m_items[static_cast<std::size_t>(index)];
-        m_items.erase(m_items.begin() + index);
-        return item;
-    }
-
-    Qt::Orientations expandingDirections() const override {
+// The static Qt build has no JPEG reader. Use the GDI+ session started by the overlay.
+QPixmap bannerArt() {
+    const auto path = resourceFile("bg2.jpg").toStdWString();
+    Gdiplus::Bitmap image(path.c_str());
+    if (image.GetLastStatus() != Gdiplus::Ok) {
         return {};
     }
+    QImage art(image.GetWidth(), image.GetHeight(), QImage::Format_RGB32);
+    if (art.isNull()) return {};
+    const Gdiplus::Rect bounds(0, 0, art.width(), art.height());
+    Gdiplus::BitmapData data{};
+    data.Scan0 = art.bits();
+    data.Stride = static_cast<INT>(art.bytesPerLine());
+    if (image.LockBits(&bounds, Gdiplus::ImageLockModeRead | Gdiplus::ImageLockModeUserInputBuf,
+                       PixelFormat32bppRGB, &data) != Gdiplus::Ok) {
+        return {};
+    }
+    image.UnlockBits(&data);
+    return QPixmap::fromImage(art);
+}
 
-    bool hasHeightForWidth() const override {
-        return true;
+// The illustration stays on the right, with an opaque area behind the text.
+class PanelBanner final : public QFrame {
+public:
+    explicit PanelBanner(QWidget* parent)
+        : QFrame(parent), m_art(bannerArt()) {
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        setFixedHeight(112);
     }
 
-    int heightForWidth(int width) const override {
-        return doLayout(QRect(0, 0, width, 0), true);
-    }
-
-    QSize minimumSize() const override {
-        QSize size;
-        for (const auto* item : m_items) {
-            size = size.expandedTo(item->minimumSize());
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+        QPainterPath clip;
+        clip.addRoundedRect(rect(), 12, 12);
+        p.setClipPath(clip);
+        const QColor ink("#24212a");
+        p.fillRect(rect(), ink);
+        if (!m_art.isNull()) {
+            const int artWidth = qBound(1, width() - 420, 720);
+            const int artHeight = artWidth * m_art.height() / m_art.width();
+            const int start = width() - artWidth;
+            p.drawPixmap(start, height() / 2 - artHeight * 21 / 100, artWidth, artHeight, m_art);
+            QLinearGradient wash(start, 0, width(), 0);
+            wash.setColorAt(0, ink);
+            wash.setColorAt(.23, QColor(36, 33, 42, 145));
+            wash.setColorAt(.48, Qt::transparent);
+            wash.setColorAt(1, QColor(58, 23, 32, 42));
+            p.fillRect(start, 0, artWidth, height(), wash);
         }
 
-        const auto margins = contentsMargins();
-        size += QSize(margins.left() + margins.right(), margins.top() + margins.bottom());
-        return size;
-    }
-
-    QSize sizeHint() const override {
-        return minimumSize();
-    }
-
-    void setGeometry(const QRect& rect) override {
-        QLayout::setGeometry(rect);
-        doLayout(rect, false);
+        // Fine compass lines and a red north needle.
+        p.translate(62, height() / 2.0);
+        p.setPen(QPen(QColor("#cfaf81"), 1.2));
+        p.drawEllipse(QPointF(), 28, 28);
+        for (int i = 0; i < 24; ++i) {
+            p.drawLine(QPointF(0, -32), QPointF(0, i % 6 ? -30 : -24));
+            p.rotate(15);
+        }
+        p.rotate(34);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor("#ff6557"));
+        p.drawPolygon(QPolygonF{{0,-35},{9,0},{0,-4},{-9,0}});
+        p.setBrush(QColor("#fff1d3"));
+        p.drawPolygon(QPolygonF{{0,35},{9,0},{0,4},{-9,0}});
     }
 
 private:
-    int doLayout(const QRect& rect, bool testOnly) const {
-        const auto margins = contentsMargins();
-        const int left = rect.x() + margins.left();
-        const int right = rect.right() - margins.right();
-        int x = left;
-        int y = rect.y() + margins.top();
-        int lineHeight = 0;
-        const int gap = spacing() >= 0 ? spacing() : 8;
+    QPixmap m_art;
+};
 
-        for (auto* item : m_items) {
-            const QSize itemSize = item->sizeHint();
-            if (x > left && x + itemSize.width() > right) {
-                x = left;
-                y += lineHeight + gap;
-                lineHeight = 0;
-            }
-
-            if (!testOnly) {
-                item->setGeometry(QRect(QPoint(x, y), itemSize));
-            }
-            x += itemSize.width() + gap;
-            lineHeight = std::max(lineHeight, itemSize.height());
-        }
-
-        return y + lineHeight + margins.bottom() - rect.y();
+class PanelSwitch final : public QCheckBox {
+public:
+    explicit PanelSwitch(QWidget* parent) : QCheckBox(parent) {
+        setFixedSize(40, 24);
+        setCursor(Qt::PointingHandCursor);
     }
 
-    std::vector<QLayoutItem*> m_items;
+protected:
+    bool hitButton(const QPoint& pos) const override { return rect().contains(pos); }
+
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QColor rail(isChecked() ? "#b43436" : "#aeb4bd");
+        p.setPen(Qt::NoPen);
+        p.setBrush(underMouse() ? rail.darker(112) : rail);
+        p.drawRoundedRect(QRectF(2, 2, 36, 20), 10, 10);
+        p.setBrush(Qt::white);
+        p.drawEllipse(QPointF(isChecked() ? 28 : 12, 12), 7, 7);
+        if (hasFocus()) {
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QColor("#99282c"));
+            p.drawRoundedRect(QRectF(.5, .5, 39, 23), 12, 12);
+        }
+    }
+};
+
+class PanelSelector final : public QComboBox {
+public:
+    using QComboBox::QComboBox;
+
+protected:
+    void paintEvent(QPaintEvent* event) override {
+        QComboBox::paintEvent(event);
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.translate(width() - 18, height() / 2);
+        p.setPen(QPen(QColor("#625d60"), 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPolyline(QPolygonF{{-4,-2}, {0,2}, {4,-2}});
+    }
+};
+
+class ResourceButton final : public QPushButton {
+public:
+    using QPushButton::QPushButton;
+
+    QSize sizeHint() const override {
+        return {fontMetrics().horizontalAdvance(text()) + 58, 55};
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+        const bool on = isChecked();
+        const bool hover = underMouse();
+        const QColor outline(on ? "#cf5450" : hover ? "#bd9890" : "#e2dfdb");
+        p.setPen(QPen(hasFocus() ? QColor("#922326") : outline, hasFocus() ? 2 : 1));
+        p.setBrush(QColor(isDown() ? "#f3dbd5" : on ? (hover ? "#ffe4df" : "#fff0ed")
+                                                    : (hover ? "#f5f0eb" : "#fbfaf8")));
+        p.drawRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), 7, 7);
+        icon().paint(&p, 10, (height() - 26) / 2, 26, 26);
+        p.setPen(on ? "#992729" : "#332f34");
+        p.drawText(rect().adjusted(41, 0, -14, 0), Qt::AlignVCenter | Qt::AlignLeft, text());
+        if (on) {
+            p.translate(width() - 12, 12);
+            p.setPen(QPen(QColor("#b43436"), 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawPolyline(QPolygonF{{-4,0}, {-1,3}, {4,-3}});
+        }
+    }
 };
 
 class ResourceSectionFrame final : public QFrame {
 public:
     using QFrame::QFrame;
 
-    void setChipLayout(ChipFlowLayout* chipLayout) {
-        m_chipLayout = chipLayout;
-        updateGeometry();
+    void setButtons(QGridLayout* grid, std::vector<QPushButton*> buttons) {
+        m_grid = grid;
+        m_buttons = std::move(buttons);
+        arrangeButtons();
     }
 
-    void updateMinimumHeightForWidth(int width) {
-        const int requiredHeight = heightForWidth(width);
-        if (requiredHeight > 0) {
-            setMinimumHeight(requiredHeight);
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QFrame::resizeEvent(event);
+        if (event->oldSize().width() != width() && m_grid) {
+            arrangeButtons();
         }
-    }
-
-    bool hasHeightForWidth() const override {
-        return m_chipLayout != nullptr;
-    }
-
-    int heightForWidth(int width) const override {
-        if (!m_chipLayout || !layout()) {
-            return -1;
-        }
-
-        const auto margins = layout()->contentsMargins();
-        const int contentWidth = std::max(0, width - margins.left() - margins.right());
-        const int headerHeight = layout()->count() > 0 ? layout()->itemAt(0)->sizeHint().height() : 0;
-        const int spacing = layout()->count() > 1 ? layout()->spacing() : 0;
-        return margins.top() + headerHeight + spacing +
-            m_chipLayout->heightForWidth(contentWidth) + margins.bottom();
     }
 
 private:
-    ChipFlowLayout* m_chipLayout = nullptr;
+    // Size columns to the longest visible name so every row lines up.
+    void arrangeButtons() {
+        const auto margins = layout()->contentsMargins();
+        const int available = contentsRect().width() - margins.left() - margins.right();
+        int cellWidth = (m_buttons.size() == 2 || m_buttons.size() == 3) ? 104 : 132;
+        for (const auto* button : m_buttons) {
+            cellWidth = qMax(cellWidth, button->sizeHint().width());
+        }
+        const int gap = m_grid->horizontalSpacing();
+        const int columns = qMax(1, (available + gap) / (cellWidth + gap));
+        while (auto* item = m_grid->takeAt(0)) {
+            delete item;
+        }
+        for (int i = 0; i < qMax(columns, m_grid->columnCount()); ++i) {
+            m_grid->setColumnStretch(i, i < columns ? 1 : 0);
+        }
+        for (int i = 0; i < static_cast<int>(m_buttons.size()); ++i) {
+            m_grid->addWidget(m_buttons[i], i / columns, i % columns);
+        }
+        layout()->invalidate();
+        updateGeometry();
+    }
+
+    QGridLayout* m_grid = nullptr;
+    std::vector<QPushButton*> m_buttons;
 };
 
 const std::set<std::string>& DefaultResourceKeys() {
@@ -211,14 +276,24 @@ ControlPanel::ControlPanel(QWidget* parent)
     setupStyle();
 
     auto* rootLayout = new QVBoxLayout(this);
-    rootLayout->setContentsMargins(16, 14, 16, 14);
-    rootLayout->setSpacing(12);
-    rootLayout->addWidget(createHeaderCard());
+    rootLayout->setContentsMargins(18, 16, 18, 16);
+    rootLayout->setSpacing(16);
+    m_banner = createHeaderCard();
+    rootLayout->addWidget(m_banner);
 
     auto* bodyLayout = new QHBoxLayout();
     bodyLayout->setContentsMargins(0, 0, 0, 0);
-    bodyLayout->setSpacing(12);
-    bodyLayout->addWidget(createControlSidebar(), 0, Qt::AlignTop);
+    bodyLayout->setSpacing(18);
+    auto* settings = new QScrollArea(this);
+    settings->setObjectName("settingsScroll");
+    settings->setFixedWidth(246);
+    settings->setFrameShape(QFrame::NoFrame);
+    settings->setWidgetResizable(true);
+    settings->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto* sidebar = createControlSidebar();
+    settings->setWidget(sidebar);
+    sidebar->setAutoFillBackground(false);
+    bodyLayout->addWidget(settings);
     bodyLayout->addWidget(createResourcePanel(), 1);
     rootLayout->addLayout(bodyLayout, 1);
 
@@ -292,7 +367,7 @@ std::vector<ControlPanel::ResourceGroup> ControlPanel::buildResourceGroups() {
         },
         {
             "任务 · 挑战",
-            "任务卷轴、任务目标与地脉仪等关键交互",
+            "任务卷轴、目标与地脉仪",
             {
                 {"连续寻宝任务", "questSerialCache"}, {"寻宝任务", "questCache"}, {"祈福任务", "questShrine"},
                 {"礼敬任务", "questBell"}, {"追击任务", "bounty"}, {"叫阵任务", "reverseBounty"}, {"地脉仪", "strongPoint"}
@@ -371,359 +446,177 @@ std::vector<ControlPanel::ResourceGroup> ControlPanel::buildResourceGroups() {
 
 void ControlPanel::setupWindow() {
     setWindowTitle(QString::fromUtf8("永劫无间资源地图控制中心"));
-    setMinimumSize(1000, 640);
-    resize(1280, 820);
+    const QSize available = screen()->availableGeometry().size() - QSize(32, 56);
+    setMinimumSize(QSize(1000, 640).boundedTo(available));
+    resize(QSize(1280, 820).boundedTo(available));
+}
+
+void ControlPanel::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    const bool compact = height() < 750;
+    const int bannerHeight = compact ? 84 : 112;
+    if (!m_banner || m_banner->height() == bannerHeight) return;
+    m_banner->setFixedHeight(bannerHeight);
+    for (const auto& section : m_resourceSections) {
+        section.layout->setVerticalSpacing(compact ? 6 : 8);
+        for (auto* button : section.buttons) {
+            button->setFixedHeight(compact ? 42 : 55);
+        }
+    }
 }
 
 void ControlPanel::setupStyle() {
+    setObjectName("controlPanel");
     setStyleSheet(R"(
         QWidget {
-            background: #f5f7fb;
-            color: #182230;
-            font-family: "HarmonyOS Sans SC", "Microsoft YaHei UI", "Microsoft YaHei";
-            font-size: 13px;
-            font-weight: 500;
-        }
-        QFrame#headerCard {
-            background: #ffffff;
-            border: 1px solid #e1e7ef;
-            border-radius: 12px;
-        }
-        QFrame#controlSidebar {
-            background: #ffffff;
-            border: 1px solid #e1e7ef;
-            border-radius: 12px;
-        }
-        QFrame#sectionCard {
-            background: #ffffff;
-            border: 1px solid #e1e7ef;
-            border-radius: 10px;
-        }
-        QWidget#headerContent, QWidget#resourcePanel, QWidget#resourceHeader,
-        QWidget#resourceHeaderActions, QWidget#contentCanvas, QWidget#contentScroll,
-        QWidget#sidebarContent, QWidget#settingGroup, QWidget#settingRow {
-            background: transparent;
-        }
-        QLabel#heroKicker {
-            background: #eff6ff;
-            color: #2563eb;
-            border: 1px solid #bfdbfe;
-            border-radius: 6px;
-            padding: 2px 7px;
-            font-size: 9px;
-            font-weight: 800;
-        }
-        QLabel#appTitle {
-            background: transparent;
-            color: #182230;
-            font-size: 20px;
-            font-weight: 800;
-        }
-        QLabel#appSubtitle, QLabel#sectionSubtitle, QLabel#fieldLabel,
-        QLabel#sectionDescription, QLabel#selectionSummary, QLabel#sidebarHint,
-        QLabel#quickPanelHotkeyHint {
-            background: transparent;
-            color: #8491a3;
-            font-size: 11px;
-            font-weight: 500;
-        }
-        QLabel#quickPanelHotkeyHint[error="true"] {
-            color: #d14343;
-        }
-        QLabel#sectionTitle, QLabel#resourcePanelTitle, QLabel#sidebarTitle {
-            background: transparent;
-            color: #182230;
-            font-weight: 700;
-        }
-        QLabel#sectionTitle {
+            color: #2c292e;
+            font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
             font-size: 14px;
         }
-        QLabel#resourcePanelTitle {
-            font-size: 17px;
-        }
-        QLabel#sidebarTitle {
-            font-size: 13px;
-        }
-        QLabel#sourceLink {
+        QWidget#controlPanel { background: #f3f1ee; }
+        QScrollArea, QScrollArea > QWidget, QWidget#contentCanvas, QLabel {
             background: transparent;
-            color: #8491a3;
-            font-size: 11px;
-            font-weight: 600;
+            border: none;
         }
-        QLabel#sourceLink a {
-            color: #2563eb;
-            text-decoration: none;
+        QFrame#controlSidebar, QFrame#sectionCard {
+            background: #ffffff;
+            border: 1px solid #e3dfda;
+            border-radius: 10px;
         }
-        QLabel#sourceLink a:hover {
-            color: #2563eb;
-            text-decoration: underline;
+        QLabel#heroKicker {
+            color: #e4c49b;
+            font: bold 11px "Segoe UI";
+            letter-spacing: 3px;
+        }
+        QLabel#appTitle {
+            color: #fffaf3;
+            font-size: 26px;
+            font-weight: bold;
+            letter-spacing: 2px;
+        }
+        QLabel#appSubtitle { color: #d7d3d6; font-size: 13px; }
+        QLabel#sidebarTitle, QLabel#sectionTitle { font-size: 16px; font-weight: bold; }
+        QLabel#resourcePanelTitle { font-size: 20px; font-weight: bold; }
+        QLabel#sectionDescription, QLabel#quickPanelHotkeyHint, QLabel#sourceLink {
+            color: #766f71;
+            font-size: 12px;
+        }
+        QLabel#quickPanelHotkeyHint[error="true"] { color: #af252c; }
+        QLabel#selectionSummary {
+            font-size: 13px;
+            color: #8e3336;
+            font-weight: bold;
+        }
+        QFrame#sectionAccent {
+            min-width: 4px;
+            max-width: 4px;
+            min-height: 16px;
+            max-height: 16px;
+            background: #b43436;
+            border-radius: 2px;
         }
         QFrame#sidebarDivider {
-            background: transparent;
-            border: 0;
-            border-top: 1px solid #edf0f5;
+            background: #ece8e4;
+            border: none;
             min-height: 1px;
             max-height: 1px;
         }
-        QLabel#opacityLabel, QLabel#opacityValueLabel, QLabel#settingLabel {
-            background: transparent;
-            color: #526071;
-            font-size: 10px;
-            font-weight: 600;
+        QLabel#fieldLabel, QLabel#opacityLabel, QLabel#opacityValueLabel {
+            font-size: 13px;
+            color: #645d61;
         }
-        QLabel#opacityValueLabel {
-            min-width: 32px;
-            color: #2563eb;
-            font-weight: 700;
-        }
-        QSlider#backgroundOpacitySlider {
-            min-width: 0;
-            min-height: 16px;
-        }
-        QSlider#backgroundOpacitySlider::groove:horizontal {
-            height: 4px;
-            border-radius: 2px;
-            background: #dfe5ee;
-        }
-        QSlider#backgroundOpacitySlider::sub-page:horizontal {
-            border-radius: 2px;
-            background: #2563eb;
-        }
-        QSlider#backgroundOpacitySlider::add-page:horizontal {
-            border-radius: 2px;
-            background: #dfe5ee;
-        }
-        QSlider#backgroundOpacitySlider::handle:horizontal {
-            width: 12px;
-            height: 12px;
+        QLabel#opacityValueLabel:enabled { color: #a62f33; font-weight: bold; }
+        QLabel#opacityValueLabel:disabled { color: #827d81; }
+        QSlider { min-height: 18px; background: transparent; }
+        QSlider::groove:horizontal { height: 4px; border-radius: 2px; background: #e8e3df; }
+        QSlider::sub-page:horizontal { border-radius: 2px; background: #b43436; }
+        QSlider::handle:horizontal {
+            width: 14px;
             margin: -5px 0;
-            border: 2px solid #ffffff;
-            border-radius: 6px;
-            background: #2563eb;
-        }
-        QComboBox {
-            min-height: 36px;
-            padding: 3px 28px 3px 10px;
-            border: 1px solid #d8dee9;
-            border-radius: 8px;
-            background: #ffffff;
-            color: #182230;
-            font-weight: 600;
-        }
-        QComboBox:hover {
-            border-color: #93b4e8;
-        }
-        QComboBox:focus {
-            border: 1px solid #2563eb;
-        }
-        QComboBox#mapCombo {
-            min-width: 0;
-        }
-        QComboBox#layerCombo {
-            min-width: 0;
-        }
-        QComboBox::drop-down {
-            border: 0;
-            width: 26px;
-        }
-        QKeySequenceEdit#quickPanelHotkeyEdit QLineEdit {
-            min-height: 34px;
-            padding: 3px 10px;
-            border: 1px solid #d8dee9;
-            border-radius: 8px;
-            background: #ffffff;
-            color: #182230;
-            font-weight: 600;
-            selection-background-color: #dbeafe;
-        }
-        QKeySequenceEdit#quickPanelHotkeyEdit QLineEdit:hover {
-            border-color: #93b4e8;
-        }
-        QKeySequenceEdit#quickPanelHotkeyEdit QLineEdit:focus {
-            border: 1px solid #2563eb;
-        }
-        QKeySequenceEdit#quickPanelHotkeyEdit QLineEdit:disabled {
-            background: #f1f4f8;
-            color: #9aa6b5;
-        }
-        QCheckBox {
-            spacing: 0;
-            color: #182230;
-        }
-        QCheckBox#switchCheck {
-            min-width: 38px;
-            max-width: 38px;
-            min-height: 20px;
-            max-height: 20px;
-        }
-        QPushButton#resourceChip {
-            min-width: 76px;
-            min-height: 34px;
-            max-height: 34px;
-            padding: 4px 12px;
-            border: 1px solid #d8dee9;
             border-radius: 7px;
-            background: #ffffff;
-            color: #344054;
-            font-size: 12px;
-            font-weight: 600;
-            text-align: center;
+            background: #b43436;
         }
-        QPushButton#resourceChip:hover {
-            border-color: #93b4e8;
-            background: #f8fafc;
+        QSlider::handle:horizontal:focus { background: #782229; }
+        QSlider::sub-page:horizontal:disabled { background: #e4e1de; }
+        QSlider::handle:horizontal:disabled { background: #bcb8b8; }
+        QComboBox, QKeySequenceEdit QLineEdit {
+            min-height: 36px;
+            padding: 1px 10px;
+            border: 1px solid #d9d4d0;
+            border-radius: 6px;
+            background: #fcfbfa;
+            color: #302c32;
+            selection-background-color: #ad3536;
+            selection-color: white;
         }
-        QPushButton#resourceChip:checked {
-            border-color: #60a5fa;
-            background: #eff6ff;
-            color: #2563eb;
+        QComboBox { padding-right: 27px; font-weight: bold; }
+        QComboBox:hover, QKeySequenceEdit QLineEdit:hover { border-color: #af9284; }
+        QComboBox:focus, QKeySequenceEdit QLineEdit:focus { border-color: #b43436; }
+        QComboBox::drop-down { border: none; width: 25px; }
+        QComboBox::down-arrow { image: none; width: 0; height: 0; }
+        QComboBox QAbstractItemView {
+            background: white;
+            border: 1px solid #d9d4d0;
+            outline: none;
+            selection-background-color: #f8e7e2;
+            selection-color: #97282e;
         }
-        QPushButton#resourceChip:checked:hover {
-            border-color: #3b82f6;
-            background: #dbeafe;
-        }
-        QPushButton#resourceChip:pressed {
-            background: #e0edff;
-            border-color: #60a5fa;
-        }
-        QPushButton#resourceChip:focus {
-            border: 1px solid #2563eb;
-        }
-        QCheckBox#switchCheck::indicator {
-            width: 38px;
-            height: 20px;
-            border-radius: 10px;
-            border: 1px solid #c7d0dd;
-            background: #e4e9f0;
-        }
-        QCheckBox#switchCheck::indicator:checked {
-            border-color: #2563eb;
-            background: #2563eb;
-        }
-        QCheckBox#switchCheck::indicator:disabled {
-            background: #eef1f5;
-            border-color: #d9e0e8;
-        }
-        QPushButton {
+        QComboBox QAbstractItemView::item { min-height: 32px; }
+        QKeySequenceEdit QLineEdit:disabled { background: #f4f2f0; color: #807b7d; }
+        QPushButton#primaryButton, QPushButton#secondaryButton {
             min-height: 34px;
-            padding: 5px 12px;
-            border-radius: 8px;
-            font-weight: 700;
+            padding: 0 12px;
+            border-radius: 6px;
+            font-weight: bold;
+            font-size: 13px;
         }
-        QPushButton#primaryButton {
-            color: #ffffff;
-            background: #2563eb;
-            border: 1px solid #2563eb;
-        }
-        QPushButton#primaryButton:hover {
-            background: #1d4ed8;
-        }
-        QPushButton#primaryButton:pressed {
-            background: #1e40af;
-        }
-        QPushButton#primaryButton:focus {
-            border: 1px solid #1d4ed8;
-        }
-        QPushButton#secondaryButton {
-            color: #344054;
-            background: #ffffff;
-            border: 1px solid #d8dee9;
-        }
-        QPushButton#secondaryButton:hover {
-            background: #f8fafc;
-            border-color: #93b4e8;
-        }
-        QPushButton#secondaryButton:pressed {
-            background: #eef2f7;
-        }
-        QPushButton#secondaryButton:focus {
-            border: 1px solid #2563eb;
-        }
-        QSlider#backgroundOpacitySlider:disabled {
-            background: transparent;
-        }
-        QSlider#backgroundOpacitySlider:disabled::groove:horizontal {
-            background: #e7ebf1;
-        }
-        QSlider#backgroundOpacitySlider:disabled::sub-page:horizontal {
-            background: #d6dde8;
-        }
-        QSlider#backgroundOpacitySlider:disabled::handle:horizontal {
-            background: #b8c3d3;
-        }
-        QScrollArea#contentScroll, QWidget#contentCanvas, QWidget#resourcePanel {
-            background: transparent;
-            border: 0;
-        }
-        QScrollBar:vertical {
-            width: 7px;
-            background: transparent;
-        }
-        QScrollBar::handle:vertical {
-            min-height: 42px;
-            border-radius: 3px;
-            background: #b8c3d3;
-        }
-        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-            height: 0;
-        }
+        QPushButton#primaryButton { color: white; background: #b43436; border: 1px solid #b43436; }
+        QPushButton#primaryButton:hover { background: #9d2b30; }
+        QPushButton#primaryButton:pressed { background: #842229; }
+        QPushButton#primaryButton:focus { border-color: #58131b; }
+        QPushButton#secondaryButton { background: #fff; border: 1px solid #d9d4d0; }
+        QPushButton#secondaryButton:hover { color: #97282e; border-color: #b97a76; }
+        QPushButton#secondaryButton:pressed { background: #f8e7e2; }
+        QPushButton#secondaryButton:focus { border-color: #a0292f; }
+        QScrollBar:vertical { width: 8px; background: transparent; }
+        QScrollBar::handle:vertical { min-height: 42px; border-radius: 4px; background: #cac4bf; }
+        QScrollBar::handle:vertical:hover { background: #a09a98; }
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
     )");
 }
 
 QFrame* ControlPanel::createHeaderCard() {
-    auto* card = new QFrame(this);
-    card->setObjectName("headerCard");
-    applyCardShadow(card);
-    auto* layout = new QHBoxLayout(card);
-    layout->setContentsMargins(18, 10, 18, 10);
-    layout->setSpacing(16);
+    auto* card = new PanelBanner(this);
+    auto* layout = new QVBoxLayout(card);
+    layout->setContentsMargins(118, 4, 12, 4);
+    layout->setSpacing(3);
+    layout->setAlignment(Qt::AlignVCenter);
 
-    auto* titleBlock = new QVBoxLayout();
-    titleBlock->setSpacing(1);
-    titleBlock->setContentsMargins(0, 0, 0, 0);
-
-    auto* kicker = new QLabel(QString::fromUtf8("NARAKA MAP TOOL"), card);
+    auto* kicker = new QLabel("NARAKA MAP TOOL", card);
     kicker->setObjectName("heroKicker");
-    kicker->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-
     auto* title = new QLabel(QString::fromUtf8("地图资源辅助"), card);
     title->setObjectName("appTitle");
     auto* subtitle = new QLabel(QString::fromUtf8("选择地图与资源类型，覆盖层会随游戏地图自动显示。"), card);
     subtitle->setObjectName("appSubtitle");
-    titleBlock->addWidget(kicker);
-    titleBlock->addWidget(title);
-    titleBlock->addWidget(subtitle);
-
-    layout->addLayout(titleBlock);
-    layout->addStretch(1);
-
-    auto* headerHint = new QLabel(QString::fromUtf8("选择地图后，在右侧筛选要显示的资源"), card);
-    headerHint->setObjectName("sidebarHint");
-    headerHint->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    layout->addWidget(headerHint);
+    layout->addWidget(kicker);
+    layout->addWidget(title);
+    layout->addWidget(subtitle);
     return card;
 }
 
 QFrame* ControlPanel::createControlSidebar() {
     auto* sidebar = new QFrame(this);
     sidebar->setObjectName("controlSidebar");
-    sidebar->setFixedWidth(252);
-    sidebar->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Maximum);
-    applyCardShadow(sidebar);
-
     auto* layout = new QVBoxLayout(sidebar);
-    layout->setContentsMargins(16, 16, 16, 14);
-    layout->setSpacing(12);
-
-    auto* mapTitle = new QLabel(QString::fromUtf8("地图"), sidebar);
-    mapTitle->setObjectName("sidebarTitle");
-    layout->addWidget(mapTitle);
+    layout->setContentsMargins(18, 17, 18, 16);
+    layout->setSpacing(9);
 
     auto* mapLabel = new QLabel(QString::fromUtf8("当前地图"), sidebar);
-    mapLabel->setObjectName("fieldLabel");
+    mapLabel->setObjectName("sidebarTitle");
     layout->addWidget(mapLabel);
 
-    m_mapCombo = new QComboBox(sidebar);
+    m_mapCombo = new PanelSelector(sidebar);
     m_mapCombo->setObjectName("mapCombo");
     m_mapCombo->addItem(QString::fromUtf8("聚窟州"), "0");
     m_mapCombo->addItem(QString::fromUtf8("火罗国"), "1");
@@ -744,17 +637,19 @@ QFrame* ControlPanel::createControlSidebar() {
     m_layerLabel = new QLabel(QString::fromUtf8("地图楼层"), m_layerField);
     m_layerLabel->setObjectName("fieldLabel");
     layerField->addWidget(m_layerLabel);
-    m_layerCombo = new QComboBox(m_layerField);
+    m_layerCombo = new PanelSelector(m_layerField);
     m_layerCombo->setObjectName("layerCombo");
     m_layerCombo->addItem(QString::fromUtf8("地表层"), 0);
     m_layerCombo->addItem(QString::fromUtf8("地下层"), 1);
     m_layerCombo->setCurrentIndex(0);
     layerField->addWidget(m_layerCombo);
     layout->addWidget(m_layerField);
+    layout->addSpacing(5);
     auto* divider = new QFrame(sidebar);
     divider->setObjectName("sidebarDivider");
     layout->addWidget(divider, 0, Qt::AlignTop);
 
+    layout->addSpacing(4);
     auto* displayTitle = new QLabel(QString::fromUtf8("显示设置"), sidebar);
     displayTitle->setObjectName("sidebarTitle");
     layout->addWidget(displayTitle);
@@ -767,7 +662,8 @@ QFrame* ControlPanel::createControlSidebar() {
         rowLayout->setSpacing(8);
         auto* label = new QLabel(text, row);
         label->setObjectName("settingLabel");
-        auto* toggle = new QCheckBox(row);
+        auto* toggle = new PanelSwitch(row);
+        toggle->setAccessibleName(text);
         toggle->setObjectName("switchCheck");
         toggle->setCursor(Qt::PointingHandCursor);
         rowLayout->addWidget(label);
@@ -798,6 +694,8 @@ QFrame* ControlPanel::createControlSidebar() {
     m_backgroundOpacitySlider->setValue(100);
     m_backgroundOpacitySlider->setCursor(Qt::PointingHandCursor);
     m_backgroundOpacitySlider->setEnabled(false);
+    m_backgroundOpacitySlider->setAccessibleName(opacityLabel->text());
+    m_opacityValueLabel->setEnabled(false);
     layout->addWidget(m_backgroundOpacitySlider);
     layout->addSpacing(4);
 
@@ -818,6 +716,7 @@ QFrame* ControlPanel::createControlSidebar() {
     quickPanelDivider->setObjectName("sidebarDivider");
     layout->addWidget(quickPanelDivider, 0, Qt::AlignTop);
 
+    layout->addSpacing(4);
     auto* quickPanelTitle = new QLabel(QString::fromUtf8("快捷操作"), sidebar);
     quickPanelTitle->setObjectName("sidebarTitle");
     layout->addWidget(quickPanelTitle);
@@ -829,7 +728,6 @@ QFrame* ControlPanel::createControlSidebar() {
 
     auto* quickPanelHotkeyLabel = new QLabel(QString::fromUtf8("快捷键"), sidebar);
     quickPanelHotkeyLabel->setObjectName("fieldLabel");
-    layout->addWidget(quickPanelHotkeyLabel);
 
     QKeySequence configuredHotkey = QKeySequence::fromString(
         QString::fromStdString(ConfigManager::quickPanelHotkey), QKeySequence::PortableText);
@@ -847,7 +745,10 @@ QFrame* ControlPanel::createControlSidebar() {
     if (auto* lineEdit = m_quickPanelHotkeyEdit->findChild<QLineEdit*>()) {
         lineEdit->installEventFilter(this);
     }
-    layout->addWidget(m_quickPanelHotkeyEdit);
+    auto* shortcutRow = new QHBoxLayout();
+    shortcutRow->addWidget(quickPanelHotkeyLabel);
+    shortcutRow->addWidget(m_quickPanelHotkeyEdit, 1);
+    layout->addLayout(shortcutRow);
 
     m_quickPanelHotkeyHint = new QLabel(
         QString::fromUtf8("按住 %1 呼出，松开后返回游戏")
@@ -857,12 +758,12 @@ QFrame* ControlPanel::createControlSidebar() {
     m_quickPanelHotkeyHint->setWordWrap(true);
     layout->addWidget(m_quickPanelHotkeyHint);
 
-    layout->addSpacing(8);
+    layout->addStretch(1);
     auto* footerDivider = new QFrame(sidebar);
     footerDivider->setObjectName("sidebarDivider");
     layout->addWidget(footerDivider, 0, Qt::AlignTop);
     auto* sourceLink = new QLabel(
-        QString::fromUtf8("<a href=\"https://github.com/EscapeVelocity-Free/NarakaMapTool\">↗ GitHub 开源</a>"), sidebar);
+        QString::fromUtf8("<a style=\"color:#675857;text-decoration:none\" href=\"https://github.com/EscapeVelocity-Free/NarakaMapTool\">GitHub 开源 ↗</a>"), sidebar);
     sourceLink->setObjectName("sourceLink");
     sourceLink->setTextInteractionFlags(Qt::TextBrowserInteraction);
     sourceLink->setOpenExternalLinks(true);
@@ -884,25 +785,17 @@ QWidget* ControlPanel::createResourcePanel() {
     headerLayout->setContentsMargins(2, 0, 2, 0);
     headerLayout->setSpacing(10);
 
-    auto* heading = new QVBoxLayout();
-    heading->setContentsMargins(0, 0, 0, 0);
-    heading->setSpacing(1);
     auto* title = new QLabel(QString::fromUtf8("资源筛选"), header);
     title->setObjectName("resourcePanelTitle");
-    auto* description = new QLabel(QString::fromUtf8("根据当前地图选择需要显示的资源"), header);
-    description->setObjectName("sectionDescription");
-    heading->addWidget(title);
-    heading->addWidget(description);
-    headerLayout->addLayout(heading);
-    headerLayout->addStretch(1);
-
+    headerLayout->addWidget(title);
     m_selectionSummaryLabel = new QLabel(QString::fromUtf8("已显示 0 / 0"), header);
     m_selectionSummaryLabel->setObjectName("selectionSummary");
     headerLayout->addWidget(m_selectionSummaryLabel);
+    headerLayout->addStretch(1);
     m_selectAllButton = createCommandButton(QString::fromUtf8("全选"), "primaryButton");
     m_clearAllButton = createCommandButton(QString::fromUtf8("清空"), "secondaryButton");
-    m_selectAllButton->setMinimumWidth(62);
-    m_clearAllButton->setMinimumWidth(62);
+    m_selectAllButton->setMinimumWidth(74);
+    m_clearAllButton->setMinimumWidth(74);
     headerLayout->addWidget(m_selectAllButton);
     headerLayout->addWidget(m_clearAllButton);
     panelLayout->addWidget(header);
@@ -916,11 +809,10 @@ QWidget* ControlPanel::createResourcePanel() {
     auto* content = new QWidget(scrollArea);
     content->setObjectName("contentCanvas");
     auto* contentLayout = new QGridLayout(content);
-    contentLayout->setContentsMargins(2, 2, 8, 2);
-    contentLayout->setHorizontalSpacing(10);
-    contentLayout->setVerticalSpacing(10);
-    contentLayout->setColumnStretch(0, 1);
-    contentLayout->setColumnStretch(1, 1);
+    contentLayout->setContentsMargins(0, 0, 0, 0);
+    contentLayout->setAlignment(Qt::AlignTop);
+    contentLayout->setHorizontalSpacing(14);
+    contentLayout->setVerticalSpacing(14);
     m_resourceGrid = contentLayout;
 
     for (const auto& group : buildResourceGroups()) {
@@ -936,73 +828,64 @@ QFrame* ControlPanel::createResourceSection(const ResourceGroup& group) {
     auto* card = new ResourceSectionFrame(this);
     card->setObjectName("sectionCard");
     card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    applyCardShadow(card);
 
     auto* layout = new QVBoxLayout(card);
-    layout->setContentsMargins(14, 12, 14, 14);
-    layout->setSpacing(8);
+    layout->setContentsMargins(14, 14, 14, 14);
 
     auto* header = new QVBoxLayout();
-    header->setContentsMargins(0, 0, 0, 0);
-    header->setSpacing(1);
-
+    header->setSpacing(4);
+    auto* titleRow = new QHBoxLayout();
+    titleRow->setSpacing(9);
+    auto* accent = new QFrame(card);
+    accent->setObjectName("sectionAccent");
+    titleRow->addWidget(accent);
     auto* title = new QLabel(QString::fromUtf8(group.title), card);
     title->setObjectName("sectionTitle");
+    titleRow->addWidget(title, 1);
+    header->addLayout(titleRow);
     auto* subtitle = new QLabel(QString::fromUtf8(group.subtitle), card);
     subtitle->setObjectName("sectionDescription");
-    header->addWidget(title);
     header->addWidget(subtitle);
+    layout->setSpacing(14);
     layout->addLayout(header);
 
-    auto* chips = new ChipFlowLayout();
+    auto* chips = new QGridLayout();
+    chips->setSpacing(8);
     chips->setContentsMargins(0, 0, 0, 0);
-    card->setChipLayout(chips);
 
     ResourceSectionView section{card, chips, {}};
     section.buttons.reserve(group.items.size());
     for (const auto& item : group.items) {
-        auto* button = createResourceChip(item);
-        chips->addWidget(button);
+        auto* button = createResourceChip(item, card);
         section.buttons.push_back(button);
     }
 
     layout->addLayout(chips);
+    layout->addStretch(1);
     m_resourceSections.push_back(std::move(section));
     return card;
 }
 
-QPushButton* ControlPanel::createResourceChip(const ResourceItem& item) {
-    auto* button = new QPushButton(QString::fromUtf8(item.name), this);
+QPushButton* ControlPanel::createResourceChip(const ResourceItem& item, QWidget* parent) {
+    auto* button = new ResourceButton(QString::fromUtf8(item.name), parent);
+    const auto file = QString::fromStdString(GetMappingFileName(item.key));
+    button->setIcon(QIcon(resourceFile("icons/" + file + ".png")));
     button->setObjectName("resourceChip");
     button->setCheckable(true);
     button->setCursor(Qt::PointingHandCursor);
-    button->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    m_resourceButtons[button] = ResourceBinding{item.key, item.name};
+    button->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_resourceButtons[button] = ResourceBinding{item.key};
 
-    const QString label = QString::fromUtf8(item.name);
-    const bool defaultChecked = DefaultResourceKeys().count(item.key) != 0;
-    button->setChecked(defaultChecked);
-    button->setText(defaultChecked ? QString::fromUtf8("✓ %1").arg(label) : QString::fromUtf8("  %1").arg(label));
-
-    connect(button, &QPushButton::toggled, this, [this, button, label](bool checked) {
-        button->setText(checked ? QString::fromUtf8("✓ %1").arg(label) : QString::fromUtf8("  %1").arg(label));
-        notifySelectionChanged();
-    });
+    button->setChecked(DefaultResourceKeys().count(item.key) != 0);
+    connect(button, &QPushButton::toggled, this, &ControlPanel::notifySelectionChanged);
     return button;
 }
 
 QPushButton* ControlPanel::createCommandButton(const QString& text, const QString& objectName) {
     auto* button = new QPushButton(text, this);
+    button->setCursor(Qt::PointingHandCursor);
     button->setObjectName(objectName);
     return button;
-}
-
-void ControlPanel::applyCardShadow(QFrame* card) {
-    auto* shadow = new QGraphicsDropShadowEffect(card);
-    shadow->setBlurRadius(12);
-    shadow->setOffset(0, 2);
-    shadow->setColor(QColor(15, 23, 42, 16));
-    card->setGraphicsEffect(shadow);
 }
 
 void ControlPanel::connectActions(QPushButton* selectAllButton, QPushButton* clearAllButton,
@@ -1012,6 +895,7 @@ void ControlPanel::connectActions(QPushButton* selectAllButton, QPushButton* cle
     connect(showBackgroundBox, &QCheckBox::stateChanged, [this](int state) {
         if (m_backgroundOpacitySlider) {
             m_backgroundOpacitySlider->setEnabled(state == Qt::Checked);
+            m_opacityValueLabel->setEnabled(state == Qt::Checked);
         }
         Logger::info("Control panel background switch changed: show={}", state == Qt::Checked);
         emit toggleBackground(state == Qt::Checked);
@@ -1124,81 +1008,47 @@ void ControlPanel::refreshResourceVisibility() {
     }
 
     std::vector<std::pair<ResourceSectionView*, std::size_t>> visibleSections;
-    visibleSections.reserve(m_resourceSections.size());
-
     for (auto& section : m_resourceSections) {
-        section.card->setMinimumHeight(0);
-        while (auto* item = section.layout->takeAt(0)) {
-            delete item;
-        }
-
-        bool hasVisibleResource = false;
+        std::vector<QPushButton*> buttons;
         for (auto* button : section.buttons) {
-            const auto bindingIt = m_resourceButtons.find(button);
-            const bool visible = bindingIt != m_resourceButtons.end() && isResourceAvailable(bindingIt->second);
+            const auto binding = m_resourceButtons.find(button);
+            const bool visible = binding != m_resourceButtons.end() && isResourceAvailable(binding->second);
             button->setVisible(visible);
-            if (!visible) {
-                continue;
-            }
-
-            hasVisibleResource = true;
-            ++visibleResourceCount;
-            section.layout->addWidget(button);
+            if (visible) buttons.push_back(button);
         }
-
-        section.card->setVisible(hasVisibleResource);
-        if (hasVisibleResource) {
-            ++visibleSectionCount;
-            std::size_t sectionResourceCount = 0;
-            for (auto* button : section.buttons) {
-                if (button->isVisible()) {
-                    ++sectionResourceCount;
-                }
-            }
-            visibleSections.emplace_back(&section, sectionResourceCount);
-        }
+        const auto count = buttons.size();
+        static_cast<ResourceSectionFrame*>(section.card)->setButtons(section.layout, std::move(buttons));
+        section.card->setVisible(count != 0);
+        if (!count) continue;
+        visibleSections.emplace_back(&section, count);
+        visibleResourceCount += count;
+        ++visibleSectionCount;
     }
 
-    const bool singleCategory = visibleSections.size() == 1;
+    // On 风起火罗, keep the three small categories together above the full-width loot grid.
+    const bool compactRow = visibleSections.size() == 4 && visibleSections.back().second >= 12
+        && visibleSections[0].second <= 3 && visibleSections[1].second <= 3 && visibleSections[2].second <= 3;
+    const int columns = compactRow ? 3 : 2;
+    m_resourceGrid->setRowStretch(1, compactRow ? 1 : 0);
+    for (int i = 0; i < 3; ++i) {
+        const int weight = compactRow ? qMax(2, static_cast<int>(visibleSections[i].second)) : 1;
+        m_resourceGrid->setColumnStretch(i, i < columns ? weight : 0);
+    }
+
+    // Stack a sparse category above a large one, as on 满江红.
+    const bool stack = visibleSections.size() == 2 && visibleSections.front().second <= 2;
     int row = 0;
     int column = 0;
-    for (const auto& [section, sectionResourceCount] : visibleSections) {
-        // Larger categories use the full resource width; regular categories fill one grid column.
-        const bool wide = singleCategory || sectionResourceCount >= 12;
-        section->card->setMinimumWidth(singleCategory ? kSingleCategoryMinWidth : 0);
-        section->card->setMaximumWidth(singleCategory ? kSingleCategoryMaxWidth : QWIDGETSIZE_MAX);
-        if (wide && column != 0) {
-            ++row;
-            column = 0;
-        }
-        if (m_resourceGrid) {
-            const Qt::Alignment alignment = singleCategory ? (Qt::AlignLeft | Qt::AlignTop) : Qt::AlignTop;
-            m_resourceGrid->addWidget(section->card, row, column, 1, wide ? 2 : 1, alignment);
-        }
-        // Ensure the card reserves one row for every wrapped chip before the grid receives its final geometry.
-        static_cast<ResourceSectionFrame*>(section->card)->updateMinimumHeightForWidth(
-            singleCategory ? kSingleCategoryMinWidth : std::max(1, section->card->sizeHint().width()));
-        if (wide || column == 1) {
+    for (const auto& [section, count] : visibleSections) {
+        const bool wide = stack || (column == 0 && (count >= 12 || section == visibleSections.back().first));
+        m_resourceGrid->addWidget(section->card, row, column, 1, wide ? columns : 1,
+            wide ? Qt::AlignTop : Qt::Alignment{});
+        if (wide || column == columns - 1) {
             ++row;
             column = 0;
         } else {
             ++column;
         }
-    }
-    if (m_resourceGrid) {
-        m_resourceGrid->setRowStretch(row, 1);
-        QTimer::singleShot(0, this, [this]() {
-            if (!m_resourceGrid) {
-                return;
-            }
-
-            m_resourceGrid->activate();
-            for (auto& section : m_resourceSections) {
-                if (section.card->isVisible() && section.card->width() > 0) {
-                    static_cast<ResourceSectionFrame*>(section.card)->updateMinimumHeightForWidth(section.card->width());
-                }
-            }
-        });
     }
 
     Logger::info("Control panel resource visibility refreshed: map_id={} layer={} visible_sections={} visible_resource_types={}",
@@ -1222,8 +1072,6 @@ void ControlPanel::setAllResourcesChecked(bool checked) {
         button->blockSignals(true);
         button->setChecked(checked);
         button->blockSignals(false);
-        const QString label = QString::fromUtf8(binding.displayName.c_str());
-        button->setText(checked ? QString::fromUtf8("✓ %1").arg(label) : QString::fromUtf8("  %1").arg(label));
     }
     Logger::info("Control panel bulk selection applied: checked={} available_resource_types={}", checked, updatedCount);
     notifySelectionChanged();
