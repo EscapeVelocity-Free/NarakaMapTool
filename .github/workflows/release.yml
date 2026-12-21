@@ -27,9 +27,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.conan2
-          key: conan-${{ runner.os }}-${{ hashFiles('conanfile.txt') }}
-          restore-keys: |
-            conan-${{ runner.os }}-
+          key: conan-${{ runner.os }}-${{ hashFiles('conanfile.txt', 'conan.lock') }}
 
       - name: Set up MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -42,7 +40,7 @@ jobs:
         shell: pwsh
         run: |
           conan profile detect --force
-          conan install . --output-folder=build --build=missing -s build_type=Release -s compiler.runtime=static -s compiler.cppstd=17
+          conan install . --lockfile=conan.lock --output-folder=build --build=missing -s build_type=Release -s compiler.runtime=static -s compiler.cppstd=17
 
       - name: Register Conan CMake presets
         shell: pwsh
